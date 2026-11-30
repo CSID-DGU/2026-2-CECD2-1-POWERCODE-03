@@ -118,6 +118,9 @@ globalThis.fetch = async (url, options = {}) => {
   const target = new URL(String(url), "http://local.test");
   requested.push({ path: target.pathname, search: target.search, method: options.method ?? "GET", body: options.body ? JSON.parse(options.body) : undefined });
   if (target.pathname === "/api/auth/me") return json({ user: currentUser });
+  // 비교 목록 응답을 상태 코드로 바꾸는 시험용 덮어쓰기(routes의 `GET /api/comparisons`가 있으면 그것이 먼저).
+  const comparisonsOverride = target.pathname === "/api/comparisons" && routes[`GET /api/comparisons`];
+  if (comparisonsOverride) return comparisonsOverride(target, options);
   const evaluation = evaluationResponse(sample, fake, options.method ?? "GET", target, options.body ? JSON.parse(options.body) : undefined);
   if (evaluation) return evaluation;
   const handler = routes[`${options.method ?? "GET"} ${target.pathname}`];
@@ -165,7 +168,9 @@ const mount = async (path, { up = true, state } = {}) => {
     router.dispose();
     client.clear();
   };
-  return { renderer, router, shown, button, click, link, go, row, cleanup };
+  /** 조회가 모두 끝났다(진행 중인 조회 없음). */
+  const idle = () => client.isFetching() === 0;
+  return { renderer, router, shown, button, click, link, go, row, idle, cleanup };
 };
 const elements = (node) => (Array.isArray(node) ? node.flatMap(elements) : React.isValidElement(node) ? [node, ...elements(node.props.children)] : []);
 const openDialog = (app) => app.renderer.root.findAllByType(Dialog).find((node) => node.props.open);
@@ -192,7 +197,22 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   routes = baseRoutes();
   const app = await mount("/detection/operations", { up: false });
   await wait(() => app.row("ml:iforest").includes("1,440 ms"), "model row");
-  assert.ok(app.shown().includes("룰 버전 13"));
+  // 맨 위 요약은 이름 + 값 상자(사용자 11/30): 상자마다 [이름, 값, 덧붙임].
+  const summary = (key) => {
+    const box = app.renderer.root.findAll((node) => node.type === "div" && (node.props["data-summary"] === key || (key === "no-verdict" && node.props["data-no-verdict"])))[0];
+    return box ? box.findAll((node) => node.type === "dt" || node.type === "dd").map((node) => text(node.children)) : null;
+  };
+  assert.deepEqual(summary("rule-version").slice(0, 2), ["룰 버전", "13"]);
+  assert.ok(summary("rule-version")[2].startsWith("마지막 변경") && summary("rule-version")[2].endsWith("룰 설정으로 이동"), summary("rule-version")[2]);
+  assert.deepEqual(summary("models"), ["운영 머신러닝 모델", "1개"]);
+  assert.equal(summary("decisions")[0], "최근 1시간 판정");
+  assert.match(summary("decisions")[1], /^[0-9,]+건$/);
+  // 맨 위 "운영 + 모델 교체·복원" 줄은 없다: 모델 교체는 현재 운영 머신러닝 모델 구역 제목 줄, 복원은 모델 교체 이력 카드 제목 줄(사용자 11/30).
+  assert.ok(!app.renderer.root.findAll((node) => node.type === "h2").some((node) => text(node.children) === "운영"), "no top title row");
+  const mlPart = app.renderer.root.findAll((node) => node.type === "section" && node.props["aria-label"] === "현재 운영 머신러닝 모델")[0];
+  assert.ok(mlPart.findAll((node) => node.type === "a" && node.props.href === "/detection/operations/replace" && text(node.children) === "모델 교체").length === 1, "replace sits in the model part");
+  const historyCard = app.renderer.root.findAll((node) => node.type === "div" && node.props.id === "operations-history")[0];
+  assert.ok(historyCard.findAll((node) => node.type === "button" && text(node.children) === "복원").length === 1, "restore sits on the history card");
   assert.deepEqual(tocSections(app, "operations"), [["operations-status", "운영 버전 상태"], ["operations-history", "모델 교체 이력"], ["operations-jobs", "작업"]], "TOC targets carry the area titles");
   assert.ok(app.row("hard:process-status").startsWith("상태가 S가 아님") && app.row("hard:process-status").includes("정상"));
   assert.ok(app.row("hard:negative-duration").includes("주의") && app.row("hard:negative-duration").includes("입력 형식 오류 6"));
@@ -207,7 +227,7 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   assert.ok(app.renderer.root.findAll((node) => node.type === "th").some((node) => text(node.children) === "자리 · 모델"));
   assert.ok(app.shown().includes("틀마다 1개 운영 · 같은 틀이면 교체, 빈 틀이면 추가"));
   assert.ok(!app.shown().includes("모델 종류마다 운영 버전 1개"));
-  assert.ok(app.shown().includes("판정 없이 실패 4건 · 최근 1시간 · 작업 실패 1 · 룰 세트 읽기 실패 1 · operational_state_unavailable 2 · 방법별 집계와 별도"));
+  assert.deepEqual(summary("no-verdict"), ["판정 없이 실패", "4건", "최근 1시간 · 작업 실패 1 · 룰 세트 읽기 실패 1 · operational_state_unavailable 2 · 방법별 집계와 별도"]);
   assert.ok(app.shown().includes("2a91e6d7 · V3 → 4d2f7c10 · V4"));
   assert.ok(!/정책|deadlineMs|category-k-of-n/.test(app.shown()), "the detection policy is not shown");
   assert.ok(app.shown().includes("모델 교체 추천 미연결 · service_unavailable"), "production has no comparison sample");
@@ -244,6 +264,34 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   assert.deepEqual(posts(`/api/configurations/${V_ACTIVE}/applications`).at(-1).body, { operation: "retire", expectedRevision: 7, confirmRetire: true });
   await wait(() => app.shown().includes("운영 중인 머신러닝 모델이 없습니다. 룰만으로 판정합니다."), "reloaded state");
   await app.cleanup();
+
+  // 제외는 성공했지만 다시 읽기(GET /api/operational-state)가 실패: 이전 값이 남아 있어도 실패 표시와 [다시 조회]가 운영 버전 상태 카드 안 맨 위에 보인다.
+  operational = freshState();
+  let stateDown = false;
+  routes = baseRoutes({
+    "GET /api/operational-state": () => (stateDown ? json({ code: "internal_error" }, 500) : json(operational)),
+    "POST /api/configurations/4d2f7c10-6b1e-4e39-9a44-1c0e7b85d2a6/applications": () => {
+      stateDown = true;
+      return json({ revision: 8, previousRevision: 7, models: [], changes: [{ type: "retired", configVersionId: V_ACTIVE, modelKey: "iforest" }], changedAt: iso(0), appliesFrom: "next_decision" });
+    },
+  });
+  const stale = await mount("/detection/operations", { up: false });
+  await wait(() => stale.button("운영에서 제외"), "retire button");
+  await stale.click("운영에서 제외");
+  await wait(() => openDialog(stale), "retire dialog");
+  await approveDialog(stale);
+  await pressDialog(stale, "운영에서 제외");
+  await wait(() => stale.shown().includes("제외됨") && stale.shown().includes("운영 상태 조회 실패 · internal_error"), "failure shown with the kept values");
+  const statusCard = stale.renderer.root.findAll((node) => node.type === "div" && node.props.id === "operations-status")[0];
+  assert.ok(text(statusCard.children).includes("운영 상태 조회 실패 · internal_error"), "failure sits in the status card");
+  assert.ok(statusCard.findAll((node) => node.type === "button" && text(node.children) === "다시 조회").length === 1, "retry is offered");
+  assert.ok(statusCard.findAll((node) => node.type === "div" && node.props["data-summary"] === "models").length === 1, "the earlier values stay visible");
+  const reads = requested.filter((call) => call.path === "/api/operational-state").length;
+  stateDown = false;
+  // 맨 위 추천 미연결 패널에도 [다시 조회]가 있어(up: false) 카드 안의 버튼을 누른다.
+  await act(async () => statusCard.findAll((node) => node.type === "button" && text(node.children) === "다시 조회")[0].props.onClick());
+  await wait(() => requested.filter((call) => call.path === "/api/operational-state").length > reads && !stale.shown().includes("운영 상태 조회 실패"), "retry clears the failure");
+  await stale.cleanup();
 
   operational = freshState();
   routes = baseRoutes({ [`POST /api/configurations/${V_ACTIVE}/applications`]: () => json({ code: "active_set_revision_conflict", currentRevision: 8 }, 409) });
@@ -294,6 +342,9 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   await pressDialog(app, "복원 요청");
   await wait(() => app.shown().includes("운영 모델 2a91e6d7 · V3로 전환됨 · 이후 판정부터 2a91e6d7 · V3 사용"), "restored");
   assert.deepEqual(posts("/api/active-models/restore").at(-1).body, { operation: "restore", expectedRevision: 7, targetRevision: 6, confirmRetire: true });
+  // 복원 결과 안내는 [복원]을 누른 모델 교체 이력 카드 바로 위(사용자 11/30): 운영 버전 상태 카드 뒤, 이력 카드 앞.
+  const order = app.renderer.root.findAll((node) => typeof node.type === "string" && (node.props["data-banner"] === "changed" || node.props.id === "operations-status" || node.props.id === "operations-history"));
+  assert.deepEqual(order.map((node) => node.props.id ?? node.props["data-banner"]), ["operations-status", "changed", "operations-history"], "restore result sits above the history card");
   await app.cleanup();
 }
 
@@ -443,7 +494,8 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   const latestRow = saved[1];
   const settle = async (app, id) => {
     await wait(() => requested.some((call) => call.path === `/api/comparisons/${id}`), `detail ${id} read`);
-    await wait(() => app.row("ml:iforest").includes("1,440 ms") && !app.shown().includes("모델 교체 추천 조회 중"), "card settled");
+    // 추천은 조회 중에 아무것도 그리지 않으므로(사용자 11/30) 문구 대신 진행 중인 조회가 없을 때까지 기다린다.
+    await wait(() => app.row("ml:iforest").includes("1,440 ms") && app.idle(), "card settled");
   };
 
   sample.comparisons.push(latestRow);
@@ -453,6 +505,12 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   await wait(() => shown.shown().includes("모델 교체 추천 4d2f7c10 · V4 → 7be19a34 · 실험 7 · 시스템 추천 · 자동 교체 안 함"), "recommend_replace shown");
   assert.ok(!shown.shown().includes("해당 없음") && !shown.shown().includes("EIF 계열"), "not_applicable element is not shown");
   assert.ok(shown.link("수락하고 교체"), "accept from the card");
+  // 화면 맨 위 알림 패널(사용자 11/30): info 바탕 + 아이콘, 첫 카드(운영 버전 상태)보다 앞, 카드 안에는 없다.
+  const marks = shown.renderer.root.findAll((node) => typeof node.type === "string" && (node.props["data-rec-state"] === "current" || node.props.id === "operations-status"));
+  assert.deepEqual(marks.map((node) => node.props.id ?? node.props["data-rec-state"]), ["current", "operations-status"], "the recommendation panel sits above the first card");
+  assert.ok(marks[0].props.className.includes("bg-info-soft") && marks[0].props["data-rec-panel"] === "", "panel look");
+  assert.ok(marks[0].findAll((node) => node.type === "a" && text(node.children) === "수락하고 교체")[0].props.className.includes("bg-info-text"), "accept button uses the info colour");
+  assert.equal(marks[1].findAll((node) => node.props?.["data-rec-state"]).length, 0, "not inside the status card");
   await shown.cleanup();
 
   // 같은 종류의 더 최근 결과가 근거 부족이면 그 앞 추천도 보이지 않는다(eif는 해당 없음).
@@ -471,6 +529,23 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   assert.ok(!keep.shown().includes("모델 교체 추천") && !keep.shown().includes("현재 유지"), "no card for keep_current");
   await keep.cleanup();
   sample.comparisons.splice(0, sample.comparisons.length, ...saved);
+
+  // 추천 조회 미연결(503) = 회색 패널 + [다시 조회], 오류 표시 없음. 그 밖의 실패(500) = 오류 표시(사용자 11/30 승인).
+  const errorBoxes = (app) => app.renderer.root.findAll((node) => typeof node.type === "string" && node.props.role === "alert" && text(node.children).includes("모델 교체 추천"));
+  routes = baseRoutes({ "GET /api/comparisons": () => json({ code: "service_unavailable" }, 503) });
+  const down = await mount("/detection/operations");
+  await wait(() => down.shown().includes("모델 교체 추천 미연결 · service_unavailable") && down.idle(), "unconnected panel");
+  const grey = down.renderer.root.findAll((node) => typeof node.type === "string" && node.props["data-rec-state"] === "unconnected")[0];
+  assert.ok(grey.props.className.includes("bg-muted") && grey.props["data-rec-panel"] === "", "grey panel");
+  assert.ok(grey.findAll((node) => node.type === "button" && text(node.children) === "다시 조회").length === 1, "retry in the panel");
+  assert.equal(errorBoxes(down).length, 0, "no error box for an unconnected service");
+  await down.cleanup();
+  routes = baseRoutes({ "GET /api/comparisons": () => json({ code: "internal_error" }, 500) });
+  const broken = await mount("/detection/operations");
+  await wait(() => broken.shown().includes("모델 교체 추천 조회 실패 · internal_error") && broken.idle(), "error shown");
+  assert.equal(errorBoxes(broken).length, 1, "a real failure is an error box");
+  assert.equal(broken.renderer.root.findAll((node) => node.props?.["data-rec-panel"] === "").length, 0, "no panel for a real failure");
+  await broken.cleanup();
 }
 
 console.log("operations page tests passed: status badges, overview, retire, restore, replace 3 steps, stale, production block");
