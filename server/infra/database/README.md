@@ -7,7 +7,7 @@ Status: current
 
 - Issue #32 기준: 최신 PostgreSQL·공통 규약·LLM 기획 반영. `schema.dbml`은 최종 목표 구조의 시각화, 실행 원본은 migration SQL
 - 목표 구조(Issue #32 당시): public 28테이블 + `powercode_queue` 기존 물리 큐 2테이블. 기존 public 24테이블 보존, BODY·BODY 연결·불변 입력·LLM 결과 4테이블만 추가
-- 현재 `schema.dbml`: 001~023 전체 + 024 [제안] + 025·026 반영(024·025·026 절) + 027 `job_kind` 값 1개(확정 11/14) + 028 + 029(014 표에 열 1개) + 030(002·009 표 열·인덱스, 새 표 1개) + 031(004 표 CHECK 2개, DBML Note만) + 032(014 표에 열 2개·자기 참조 FK 2개·부분 UNIQUE 색인 1개) + 033(새 표 5개) + 035(새 표 3개·022 표 열 2개), public 83테이블 + `powercode_queue` 5테이블(DBML 파싱 기준, 033 전 75·035 전 80). 004_feature_pipeline·005~009 추가분 24테이블 보강, 011 3테이블·012 1테이블·014 3테이블·015 3테이블·019 4테이블·022 4테이블·023 2테이블·024 1테이블·025 2테이블 추가, 026은 022 표에 열 1개 추가. 013(#82)은 함수 설정만 바꿔 DBML 변경 없음
+- 현재 `schema.dbml`: 001~023 전체 + 024 [제안] + 025·026 반영(024·025·026 절) + 027 `job_kind` 값 1개(확정 11/14) + 028 + 029(014 표에 열 1개) + 030(002·009 표 열·인덱스, 새 표 1개) + 031(004 표 CHECK 2개, DBML Note만) + 032(014 표에 열 2개·자기 참조 FK 2개·부분 UNIQUE 색인 1개) + 033(새 표 5개) + 034(002 표 열 1개 NULL 허용, CHECK는 DBML Note만) + 035(새 표 3개·022 표 열 2개), public 83테이블 + `powercode_queue` 5테이블(DBML 파싱 기준, 033 전 75·035 전 80). 004_feature_pipeline·005~009 추가분 24테이블 보강, 011 3테이블·012 1테이블·014 3테이블·015 3테이블·019 4테이블·022 4테이블·023 2테이블·024 1테이블·025 2테이블 추가, 026은 022 표에 열 1개 추가. 013(#82)은 함수 설정만 바꿔 DBML 변경 없음
 - 기존 001/002 불변. 003/004는 서버 미적용; ERD 등록·SQL 검수와 실제 운영 적용 구분
 - PostgreSQL 17.11 실제 public24+queue2 존재 확인 기록과 정합. 서버 schema/version 이력 및 완전 DDL 일치는 별도 사전 확인 필요
 
@@ -366,6 +366,17 @@ SELECT r.rolname,
 - 시험(`erd-v03-email-alerts.mjs`, `erd-v03.mjs`가 호출): `erd033_upgrade`(001~032 + 032 시점 역할 스크립트 → 033: PK·FK 2개(cascade·set null)·UNIQUE 2개·부분 색인·트리거 없음, 기존 표 색인 수 그대로, 역할 스크립트 재적용 전 42501, 재적용 뒤 역할 5개 권한 정확 일치, 실제 LOGIN API의 설정 upsert·켜기 CHECK·연결 확인 기록·경계 설정·알림 대상 ON CONFLICT·발송 once key·SKIP LOCKED 가져오기·정리 DELETE, TRUNCATE·다른 역할 42501, CHECK 경계(포트·보안·비밀번호 형식·주소·받는 사람·payload·상태별 열), 다시 실행 42P07 뒤 상태 그대로, DBML parity). API 경로는 `backend/tests/email-alerts.integration.mjs`(CI 단계 "Email alerts API and runner under runtime role")
 - 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 묶음에 033·`qa_email_alerts_service` 추가, `erd-v03.mjs`에 `rolesBefore033`(033 블록을 뺀 역할 스크립트)을 두고 030~032 시점에 역할 스크립트를 적용하는 `collectorMetrics030`·`feedbackCorrection032`에 넘김(026·028·029의 `rolesBefore030`은 030 블록과 함께 033 블록도 뺌)
 
+## 034 시계열 모델 버전의 피처셋 없음
+
+- 파일 `034_trend_model_feature_set_optional.sql`, 033까지 적용 뒤 한 번 실행(`psql -v ON_ERROR_STOP=1 -f`), 002 표 소유자로 실행. 문장 1개(`ALTER TABLE` 안의 NOT NULL 해제·CHECK DROP·ADD가 함께 성공·실패, 031과 같이 BEGIN..COMMIT 없음), 새 표·함수·트리거·인덱스·enum·권한 변경 없음(`scripts/database-roles.sql` 재적용 불필요 — trainer INSERT는 002 GRANT 그대로), 자동 down migration 없음. 재실행해도 결과 같음
+- 왜: 시계열 틀 모델(`ml:trend-iforest`, `contracts/model-version.md` "시계열 모델" 절)은 피처셋을 쓰지 않고 1분 칸 집계(`worker/trend_aggregation.py`)로 학습한다. `ml_config_models.feature_set_id NOT NULL`(002)이라 그 버전 행을 저장할 수 없다. 뜻 없는 피처셋 id를 넣는 대안은 쓰지 않음
+- 변경: ① `ml_config_models.feature_set_id` NOT NULL 해제(FK 그대로) ② 이름 있는 CHECK `ml_config_models_feature_set_frame_check` = `feature_set_id IS NOT NULL OR training_settings->>'frame' IS NOT DISTINCT FROM 'trend'`(행 틀·`frame` 없는 과거 행은 계속 필수 — `frame` 키가 없을 때 `= 'trend'`는 NULL이 되어 CHECK를 통과하므로 `IS NOT DISTINCT FROM`). `ml_artifacts.feature_set_id`는 002부터 NULL 허용이라 그대로(시계열 산출물은 NULL로 등록)
+- 함께 바뀐 읽기: API 활성 집합 gate의 산출물 일치 조인을 `cm.feature_set_id IS NOT DISTINCT FROM m.feature_set_id`(fit도 같음)로(`backend/src/services/activeModelSet.ts`) — NULL끼리 같게 본다. v1·v2 단일 구성 적용 경로(`configRoutes.ts`)는 v3를 받지 않으므로 그대로
+- 잠금: 문장 동안 `ml_config_models`에 ACCESS EXCLUSIVE, 새 CHECK 검증으로 표 heap을 읽음(학습 1회 = 1행이라 작다). 그동안 Trainer 학습 저장·API 버전 조회·Detector 활성 모델 적재가 잠깐 기다린다. 기존 행은 모두 값이 있어 검증 실패 없음
+- 배포 순서: migration 034 → Trainer → API. 034 전에 새 Trainer가 시계열 학습을 저장하면 그 작업만 23502로 실패하고 행 학습은 영향 없음. 이전 Trainer·API는 034 뒤에도 그대로(피처셋 있는 행만 쓰고 읽음)
+- 되돌림: `feature_set_id`가 NULL인 행이 생기기 전에만 CHECK를 지우고 NOT NULL을 다시 건다
+- 시험(`erd-v03-trend-model.mjs`, `erd-v03.mjs`가 호출): `erd034_upgrade`(001~033 + 피처셋 있는 행 → 034 한 문자열: 열 NULL 허용·CHECK 1개만 추가·검증됨, 기존 행 그대로, `feature_set_id` NULL + `frame` row·키 없음 23514, NULL + trend 허용, 재실행 같은 카탈로그·같은 판정, 남은 migration 뒤 DBML parity). 아직 실행하지 않음 — 버리는 PostgreSQL 컨테이너에서 실행할 대상. 함께 바꾼 기존 파일: `prepare-runtime-db.py` `later` 묶음에 034 추가, `schema.dbml` `ml_config_models.feature_set_id` NULL 허용
+
 ## 035 시계열 판정
 
 - 파일 `035_trend_decisions.sql`, 033까지 적용 뒤 한 번 실행(`psql -v ON_ERROR_STOP=1 -f`), 기존 표 소유자로 실행. 034와 의존 없음(어느 쪽을 먼저 적용해도 같음). 이어서 DBA가 `scripts/database-roles.sql` 재적용(035 GRANT 블록). 새 표 3개·색인, 022 표 2개에 열 1개씩. 함수·트리거·enum 없음, 단일 BEGIN..COMMIT. 자동 down migration 없음(되돌리기 = 새 표 3개 DROP + 두 열 DROP COLUMN, 이전 Detector·API는 이 표·열을 읽지 않음). 다시 실행하면 이미 있는 표에서 42P07로 실패해 전체 ROLLBACK
@@ -430,7 +441,7 @@ SELECT r.rolname,
 
 ## DBML과 SQL 대응
 
-- DBML은 001~033(024 [제안] 포함)·035 적용 후 최종 구조(컬럼·nullability·unique·FK·enum 순서). 물리 큐 5개도 명시. enum 순서는 PostgreSQL 추가 순서(`job_kind`의 `import_csv`는 explain 뒤)
+- DBML은 001~035(024 [제안] 포함) 적용 후 최종 구조(컬럼·nullability·unique·FK·enum 순서). 물리 큐 5개도 명시. enum 순서는 PostgreSQL 추가 순서(`job_kind`의 `import_csv`는 explain 뒤)
 - nullable FK는 `>?`, unique FK는 부모 `-` 자식 방향, nullable unique FK는 부모 `?-` 자식 방향으로 표시. 실제 FK 방향은 SQL/파싱 대응 시험으로 확인
 - attempt의 복합 FK 3개는 DBML의 exact-composite index 판정 한계로 `>`/`>?` 표시. 자식의 개별 PK/unique가 실제 1:1 제약을 보장한다는 주석 유지; 그림 경고를 없애려고 SQL 중복 인덱스를 추가하지 않음
 - `@dbml/core`는 현재 문법의 `dbmlv2` parser 사용. deprecated `dbml` parser는 optional 관계 문법을 지원하지 않음
