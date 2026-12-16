@@ -1,3 +1,6 @@
+import { withBasePath } from "@/lib/basePath";
+import { expireSession, getStoredToken } from "@/services/auth/session";
+
 const apiBaseUrl =
   (import.meta as ImportMeta & { env?: { VITE_API_BASE_URL?: string } }).env
     ?.VITE_API_BASE_URL ?? "";
@@ -9,15 +12,23 @@ type RequestOptions = RequestInit & {
 
 export class HttpError extends Error {
   readonly status: number;
+  readonly code?: string;
+  /** 오류 응답 본문(JSON). 코드 외 값이 필요한 호출자만 읽는다. */
+  readonly payload?: unknown;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string, payload?: unknown) {
     super(message);
     this.name = "HttpError";
     this.status = status;
+    this.code = code;
+    this.payload = payload;
   }
 }
 
-export const buildApiUrl = (path: string, params?: RequestOptions["params"]) => {
+export const buildApiUrl = (
+  path: string,
+  params?: RequestOptions["params"],
+) => {
   const url = new URL(path, apiBaseUrl || window.location.origin);
 
   Object.entries(params ?? {}).forEach(([key, value]) => {
@@ -26,7 +37,8 @@ export const buildApiUrl = (path: string, params?: RequestOptions["params"]) => 
     }
   });
 
-  return apiBaseUrl ? url.toString() : url.pathname + url.search;
+  // 같은 origin 배포는 앱 경로(/dongguk 등) 아래의 /api로 보낸다. 별도 API origin은 그대로.
+  return apiBaseUrl ? url.toString() : withBasePath(url.pathname) + url.search;
 };
 
 const getRequestHeaders = (
@@ -51,9 +63,19 @@ const getErrorMessage = async (
   path: string,
 ): Promise<HttpError> => {
   let message = method + " " + path + " failed: " + response.status;
+  let code: string | undefined;
+  let body: unknown;
 
   try {
     const payload: unknown = await response.json();
+    body = payload;
+    if (
+      payload &&
+      typeof payload === "object" &&
+      "code" in payload &&
+      typeof payload.code === "string"
+    )
+      code = payload.code;
     if (
       payload &&
       typeof payload === "object" &&
@@ -66,7 +88,7 @@ const getErrorMessage = async (
     // Keep the status-based message when the server did not return JSON.
   }
 
-  return new HttpError(message, response.status);
+  return new HttpError(message, response.status, code, body);
 };
 
 const request = async <T>(
@@ -75,14 +97,10 @@ const request = async <T>(
   options: RequestOptions = {},
   body?: unknown,
 ): Promise<T> => {
-  const {
-    params,
-    includeAuth = true,
-    headers,
-    ...requestInit
-  } = options;
+  const { params, includeAuth = true, headers, ...requestInit } = options;
 
   const requestHeaders = getRequestHeaders(headers, includeAuth);
+  const requestToken = includeAuth ? getStoredToken() : null;
   const fetchInit: RequestInit = {
     ...requestInit,
     method,
@@ -96,6 +114,12 @@ const request = async <T>(
 
   const response = await fetch(buildApiUrl(path, params), fetchInit);
   if (!response.ok) {
+    if (
+      response.status === 401 &&
+      requestToken &&
+      requestToken === getStoredToken()
+    )
+      expireSession();
     throw await getErrorMessage(response, method, path);
   }
 
@@ -121,5 +145,23 @@ export const httpClient = {
     options: RequestOptions = {},
   ): Promise<T> {
     return request<T>("PATCH", path, options, body);
+  },
+
+  /** body가 undefined면 본문·Content-Type 없이 보낸다. */
+  put<T>(
+    path: string,
+    body?: unknown,
+    options: RequestOptions = {},
+  ): Promise<T> {
+    return request<T>("PUT", path, options, body);
+  },
+
+  /** 본문(JSON)을 보낼 수 있다. 응답도 JSON이다. */
+  delete<T>(
+    path: string,
+    body?: unknown,
+    options: RequestOptions = {},
+  ): Promise<T> {
+    return request<T>("DELETE", path, options, body);
   },
 };

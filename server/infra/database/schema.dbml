@@ -1,0 +1,1932 @@
+// Target schema after migrations 001 through 022 (file-name order, enum additions committed first; 013 changes function settings only).
+// 68 public tables (4 from 019, 4 from 022) + 5 powercode_queue physical queues. View ops_operational_state (015) is SQL-only. Server application state is tracked separately.
+// Native CHECK predicates, partial/GIN indexes and triggers: canonical SQL; DBML is visualization.
+Project powercode_erd_v03 {
+  database_type: 'PostgreSQL'
+  Note: 'Additive target schema; old data preserved. Runtime worker/API switching and server migration are separate.'
+}
+
+Enum source_layer {
+  T
+  P
+  M
+  B
+}
+
+Enum audit_role {
+  user
+  admin
+}
+
+Enum job_kind {
+  preview
+  train
+  evaluate
+  recommend_rule
+  detect
+  recommend_feature
+  explain
+  import_csv
+  evaluation_set
+  compare
+  recommend_methods
+  recommend_thresholds
+  recommend_relations
+  explain_protocol
+  trend_rule_reference
+}
+
+Enum job_status {
+  queued
+  running
+  succeeded
+  failed
+  blocked
+}
+
+Enum attempt_status {
+  running
+  succeeded
+  failed
+  expired
+}
+
+Enum snapshot_status {
+  building
+  ready
+  failed
+}
+
+Enum split_role {
+  train
+  validation
+  test
+  context
+}
+
+Enum artifact_kind {
+  snapshot
+  model
+  fit
+  model_input
+}
+
+Enum application_kind {
+  apply
+  restore
+}
+
+Enum application_status {
+  queued
+  applying
+  succeeded
+  failed
+}
+
+Enum decision_status {
+  complete
+  partial
+  unavailable
+}
+
+Enum component_status {
+  succeeded
+  not_ready
+  failed
+  skipped
+}
+
+Enum measurement_status {
+  measured
+  unavailable
+}
+
+Enum queue_kind {
+  detection
+  training
+  llm_recommendation
+  llm_explanation
+}
+
+Enum producer_kind {
+  user
+  system
+}
+
+Enum body_collection_status {
+  not_collected
+  not_found
+  collected
+  failed
+}
+
+Enum body_link_status {
+  not_checked
+  unmatched
+  verified
+  ambiguous
+  failed
+}
+
+Enum body_representation {
+  unknown
+  raw
+  masked
+}
+
+Table ops_sources {
+  id uuid [pk]
+  dataset_key text [not null, unique]
+  display_name text [not null]
+  ingestion_method text [not null]
+  schema_version text [not null]
+  clock_basis jsonb [not null]
+  field_catalog jsonb [not null]
+  created_at timestamptz [not null]
+  Note: '환경/tenant가 아니라 데이터 출처 namespace. endpoint 주소·토큰·계정은 저장 안 함.'
+}
+
+Table ops_collection_checkpoints {
+  id uuid [pk]
+  source_id uuid [not null]
+  layer source_layer [not null]
+  partition_key text [not null]
+  query_from timestamptz
+  query_until timestamptz
+  cursor_state jsonb [not null]
+  completed_until timestamptz
+  last_attempt_at timestamptz
+  last_success_at timestamptz
+  error_code text
+  lease_token uuid
+  lease_until timestamptz
+  revision bigint [not null]
+  indexes {
+    (source_id, layer, partition_key) [unique]
+  }
+  Note: '계층별 진행/실패 분리. 저장 commit 후 검증 완료 범위 갱신. BODY(B)는 별도 I/O예산·재개, 탐지 critical path 비의존. 데이터/탐지job/checkpoint는 가능한 동일 PG 트랜잭션. P 준비와 전체 수집 완료는 별개.'
+}
+
+Table data_executions {
+  id uuid [pk]
+  source_id uuid [not null]
+  layer source_layer [not null]
+  execution_key text [not null]
+  key_parts jsonb [not null]
+  key_contract_version text [not null]
+  first_observed_at timestamptz [not null]
+  indexes {
+    (source_id, layer, execution_key) [unique]
+    (id, source_id, layer) [unique]
+  }
+  Note: '검증된 식별만 등록. Oracle T=transaction_id, P=transaction+process+retry, M=transaction+process+message, B=message_id. B 식별은 BODY 행 namespace이며 M 실행과 다름. 누락 retry=0 복원·process_id 단독키 금지. revision 별도.'
+}
+
+Table data_observations {
+  id uuid [pk]
+  source_id uuid [not null]
+  layer source_layer [not null]
+  execution_id uuid
+  revision_no bigint
+  checkpoint_id uuid
+  dedup_key text [not null]
+  content_hash text [not null]
+  source_revision_token text
+  source_log_time_raw text
+  source_log_occurred_at timestamptz
+  source_updated_time_raw text
+  source_updated_at timestamptz
+  api_received_at timestamptz [note: '030: NULL 허용. API 조회 응답 수신 시각만, CSV 재생은 NULL']
+  persisted_at timestamptz [not null]
+  clock_status text [not null, note: 'contracts/collector-metrics.md 2.1: offset|verified_tz|assumed_tz|unparsed|absent, 030 이전 행 unknown']
+  parsed_times jsonb [not null]
+  allowed_values jsonb [not null]
+  quality_flags jsonb [not null]
+  missing_fields jsonb [not null]
+  indexes {
+    (source_id, layer, dedup_key) [unique]
+    (execution_id, revision_no) [unique]
+    (id, source_id) [unique]
+    (id, execution_id) [unique]
+    (source_id, source_log_occurred_at) [name: 'data_observations_source_occurred_idx', note: '030 부분 인덱스 WHERE source_log_occurred_at IS NOT NULL']
+  }
+  Note: 'append-only 관측. 실행키 검증 불가 행은 execution_id/revision_no NULL로 품질 보존. source revision이 없으면 재등장/지연 순서의 완전 복원 보장 안 함; dedup 정책 버전 검증 필요. 수집시각으로 원천 수정 순서 확정 금지.'
+}
+
+Table data_transactions {
+  observation_id uuid [pk]
+  transaction_id text
+  interface_id text
+  process_hub_id text
+  start_channel_id text
+  end_channel_id text
+  process_count numeric
+  status text
+  response_code text
+  response_message text
+  interface_type text
+  category_name text
+  start_time_raw text
+  end_time_raw text
+  reported_process_time_ms numeric
+  retry_count numeric
+  Note: '원천 15필드 대응. 원천시각 원문 보존, NUMBER는 무제한정밀 numeric 제안·float/int64 일괄 강제 금지. 검증 실패 값은 NULL+관측 raw/flags. 현재 자료의 저장 복합키를 Oracle PK로 주장하지 않음.'
+}
+
+Table data_processes {
+  observation_id uuid [pk]
+  transaction_observation_id uuid
+  transaction_id text
+  process_id text
+  depend_process_id text
+  process_hub_id text
+  adapter_type text
+  channel_id text
+  status text
+  start_time_raw text
+  end_time_raw text
+  success_count numeric
+  error_count numeric
+  response_code text
+  response_message text
+  total_count numeric
+  retry_count numeric
+  Note: '원천 15필드 대응. parent FK는 같은 source·실행 관계·관측 시점 검증 후에만 채움; 미연결/모호는 NULL+flags. 미래 T 최종값 사용 금지. P interface_id/PROCESS_TIME은 원천 속성으로 생성 안 함.'
+}
+
+Table data_messages {
+  observation_id uuid [pk]
+  process_observation_id uuid
+  transaction_id text
+  process_id text
+  message_id text
+  process_channel_id text
+  data_type text
+  data_name text
+  status text
+  response_code text
+  response_message text
+  success_count numeric
+  error_count numeric
+  start_time_raw text
+  end_time_raw text
+  direction text
+  data_size numeric
+  process_datetime_raw text
+  message_index numeric
+  retry_count numeric
+  Note: '원천 18필드 대응. API 미제공은 NULL+missing_fields. M-P는 source PK와 별도 association; 미수집 retry/hub/채널로 임의 부모 생성 금지. messageBody 중복 저장 없음; 별도 BODY revision/검증 연결 참조.'
+}
+
+Table data_snapshots {
+  id uuid [pk]
+  source_id uuid [not null]
+  status snapshot_status [not null]
+  observation_cutoff_at timestamptz [not null]
+  selection_spec jsonb [not null]
+  split_spec jsonb [not null]
+  schema_version text [not null]
+  manifest_artifact_id uuid
+  manifest_hash text
+  created_by_actor_id text [not null]
+  created_at timestamptz [not null]
+  ready_at timestamptz
+  indexes {
+    (id, source_id) [unique]
+  }
+  Note: 'building→ready 후 정확한 행/revision·멤버/분할/manifest 불변. 출처별 고정본, 새 로그/BODY 자동 혼입 없음. source cutoff와 피처 가용 시점 확인. 기본 T/P/M metadata snapshot, BODY 포함/가공은 별도 명시 정책·선택·접근 검증 필요.'
+}
+
+Table data_prepared_datasets {
+  id uuid [pk]
+  source_id uuid [not null]
+  status text [not null, default: 'queued']
+  manifest jsonb [not null]
+  manifest_hash text [not null]
+  original_relative_path text [not null, unique]
+  original_hash text [not null]
+  original_byte_size bigint [not null]
+  normalized_relative_path text [unique]
+  normalized_hash text
+  row_count integer
+  row_metadata jsonb [not null, default: `'[]'::jsonb`]
+  validation_result jsonb [not null, default: `'{}'::jsonb`]
+  snapshot_id uuid [unique]
+  created_job_id uuid [not null, unique]
+  requested_by_actor_id text [not null]
+  created_at timestamptz [not null]
+  ready_at timestamptz
+  Note: 'prepared-csv-v1 isolated file import. Raw CSV and normalized JSONL hashes; row_metadata stores lineage/labels/splits without feature values. queued→ready/failed; immutable input and terminal state. ready snapshot is prepared-features-v1 header only; external reader, no operational observations or fake PROCESS. Validation and operational eligibility distinct; Detector reproduction unverified blocks application.'
+}
+
+Table data_snapshot_members {
+  snapshot_id uuid [not null]
+  source_id uuid [not null]
+  observation_id uuid [not null]
+  parent_transaction_observation_id uuid
+  split split_role [not null]
+  input_as_of timestamptz
+  label_evidence jsonb
+  indexes {
+    (snapshot_id, observation_id) [pk]
+  }
+  Note: '선택 PROCESS와 당시 유일 부모 revision 고정; 부모도 context 멤버 또는 동일 고정manifest로 추적. source/as_of·train/test 거래 중복·유효 관계는 저장 서비스/후속 migration 검증. 모든 멤버를 모델행으로 사용 금지.'
+}
+
+Table ml_feature_versions {
+  id uuid [pk]
+  definition_key text [not null]
+  version integer [not null]
+  display_name text [not null]
+  definition_kind text [not null]
+  expression jsonb [not null]
+  output_type text [not null]
+  output_unit text
+  value_policy jsonb [not null]
+  availability_spec jsonb [not null]
+  requires_fit boolean [not null]
+  content_hash text [not null]
+  created_by_actor_id text [not null]
+  created_at timestamptz [not null]
+  indexes {
+    (definition_key, version) [unique]
+  }
+  Note: '불변 정의. 업무 미확정/미지원도 상태·사유를 명시. DSL 안의 의존 참조 존재/순환/깊이는 별도 검증, 모든 transitive dependency를 FeatureSet 멤버로 고정.'
+}
+
+Table ml_feature_sets {
+  id uuid [pk]
+  schema_version text [not null]
+  transform_version text [not null]
+  output_schema jsonb [not null]
+  content_hash text [not null]
+  created_by_actor_id text [not null]
+  created_at timestamptz [not null]
+  Note: '선택·의존성·출력 순서/타입/전처리 설정의 불변 묶음. 모델마다 다른 FeatureSet 허용, 새 카탈로그 자동 편입 없음.'
+}
+
+Table ml_feature_set_members {
+  feature_set_id uuid [not null]
+  feature_version_id uuid [not null]
+  model_input boolean [not null]
+  output_position integer
+  output_name text [not null]
+  transform_settings jsonb [not null]
+  indexes {
+    (feature_set_id, feature_version_id) [pk]
+    (feature_set_id, output_name) [unique]
+    (feature_set_id, output_position) [unique]
+  }
+  Note: 'model_input=false는 계산 중간 의존성, position=NULL. 선택 입력은 position 필수·연속/순서 고정; SQL CHECK/서비스 검증 추가. 정의 자체의 이름과 출력 열 이름 구분.'
+}
+
+Table ml_rule_versions {
+  id uuid [pk]
+  rule_key text [not null]
+  version integer [not null]
+  rule_spec jsonb [not null]
+  input_spec jsonb [not null]
+  evidence_spec jsonb [not null]
+  content_hash text [not null]
+  created_by_actor_id text [not null]
+  created_at timestamptz [not null]
+  indexes {
+    (rule_key, version) [unique]
+  }
+  Note: '불변 Rule. 정의 저장과 운영 승인 구분. ML 불가 시 독립 입력으로 실행 가능한 승인 Rule만 계속, no-hit를 전체 정상으로 해석 금지.'
+}
+
+Table ml_config_versions {
+  id uuid [pk]
+  base_version_id uuid
+  source_id uuid [not null]
+  configuration_spec jsonb [not null]
+  explanation_spec jsonb [not null]
+  content_hash text [not null]
+  created_by_actor_id text [not null]
+  created_at timestamptz [not null]
+  Note: '저장마다 새 불변 버전. 모델/fit/Rule/threshold/설명 기준 묶음, 임의 child UPDATE 금지. 학습 성공은 artifact참조를 포함한 새 후보 버전, 활성화 아님. 학습범위와 환경 운영범위 별도.'
+}
+
+Table ml_config_models {
+  config_version_id uuid [not null]
+  model_key text [not null]
+  feature_set_id uuid [note: '034: NULL은 시계열 틀(training_settings.frame = trend)만 — CHECK ml_config_models_feature_set_frame_check']
+  model_artifact_id uuid
+  fit_artifact_id uuid
+  adapter_spec jsonb [not null]
+  training_settings jsonb [not null]
+  threshold_spec jsonb [not null]
+  indexes {
+    (config_version_id, model_key) [pk]
+  }
+  Note: '미학습 후보는 artifact NULL 허용. 운영 로드 전 artifact kind/FeatureSet/fit/runtime 참조 일치 검사. 여러 모델 비교/묶음은 가능하나 업무별 자동 모델 분리 없음.'
+}
+
+Table ml_config_rules {
+  config_version_id uuid [not null]
+  rule_version_id uuid [not null]
+  evaluation_order integer [not null]
+  indexes {
+    (config_version_id, rule_version_id) [pk]
+    (config_version_id, evaluation_order) [unique]
+  }
+  Note: '구성의 불변 Rule 선택/순서. 적용된 구성 묶음에서 승인된 실행 범위 판별.'
+}
+
+Table run_jobs {
+  id uuid [pk]
+  kind job_kind [not null]
+  status job_status [not null]
+  requested_by_actor_id text
+  requester_role audit_role
+  idempotency_key text
+  request_hash text [not null]
+  input_config_version_id uuid
+  input_snapshot_id uuid
+  input_spec jsonb [not null]
+  max_attempts integer [not null]
+  attempt_count integer [not null]
+  current_attempt_id uuid
+  next_run_at timestamptz [not null]
+  result_config_version_id uuid
+  result_artifact_id uuid
+  result_summary jsonb
+  error_code text
+  created_at timestamptz [not null]
+  finished_at timestamptz
+  contract_version text
+  queue queue_kind
+  producer_kind producer_kind
+  producer_key text
+  input_manifest_id uuid
+  input_decision_id uuid
+  blocked_reason_code text
+  llm_spec jsonb
+  indexes {
+    (requested_by_actor_id, kind, idempotency_key) [unique]
+  }
+  Note: 'contract_version NULL=legacy; v03=logical run_jobs ownership only. Explain user/admin; recommendation admin. New input immutable; llm_spec requires evidence/model/prompt/output-schema/reuse versions. Physical queues must not mirror v03 jobs. Lease state engine is runtime responsibility. 016: v04 = detect only, input_config_version_id NULL required, unique (kind, input_manifest_id); explain config follows its decision and may be NULL. 017: recommend_thresholds = v03, llm_recommendation queue, admin, llm_spec required; by convention no config and snapshot only in run_job_snapshots (not enforced at insert). 027 [approved 11/14]: explain_protocol = v03, llm_explanation queue, admin, llm_spec required, no config/manifest; input_decision_id = decision for alert targets, NULL for observed-path targets.'
+}
+
+Table run_job_attempts {
+  id uuid [pk]
+  job_id uuid [not null]
+  attempt_no integer [not null]
+  status attempt_status [not null]
+  worker_id text [not null]
+  lease_token uuid [not null, unique]
+  lease_until timestamptz [not null]
+  started_at timestamptz [not null]
+  heartbeat_at timestamptz
+  finished_at timestamptz
+  error_code text
+  indexes {
+    (job_id, attempt_no) [unique]
+    (id, job_id) [unique]
+  }
+  Note: '짧은 SKIP LOCKED atomic claim 후 commit·lock 해제, 계산은 밖에서 수행. heartbeat/renew·완료는 current_attempt/token/유효 lease 조건; reclaim은 새 attempt/token. 판정/완성 artifact참조와 job 성공 같은 PG 트랜잭션, 이전 worker commit 거절. backoff/시도한도·실패 보존; exactly-once 실행 보장 아님.'
+}
+
+Table ml_artifacts {
+  id uuid [pk]
+  kind artifact_kind [not null]
+  relative_path text [not null, unique]
+  content_hash text [not null]
+  byte_size bigint [not null]
+  snapshot_id uuid
+  feature_set_id uuid
+  fit_artifact_id uuid
+  created_job_id uuid
+  created_attempt_id uuid
+  format_version text [not null]
+  runtime_version text [not null]
+  metadata jsonb [not null]
+  created_at timestamptz [not null]
+  model_input_artifact_id uuid
+  Note: 'Finalized file/hash verified before registration; no staged files. model_input cache optional. Fit training snapshot may differ from target snapshot, but source/FeatureSet must match. Training model/model_input snapshot and fit lineage match. Existing artifact columns and FKs preserved.'
+}
+
+Table run_evaluations {
+  id uuid [pk]
+  job_id uuid [not null]
+  config_version_id uuid [not null]
+  snapshot_id uuid [not null]
+  purpose split_role [not null]
+  evaluation_spec_version text [not null]
+  evaluation_spec_hash text [not null]
+  evaluation_spec jsonb [not null]
+  applicability text [not null]
+  population_count bigint [not null]
+  scored_count bigint [not null]
+  unavailable_count bigint [not null]
+  metrics jsonb [not null]
+  reason_codes jsonb [not null]
+  completed_at timestamptz [not null]
+  comparison_id uuid
+  evaluation_set_id uuid
+  indexes {
+    (id, config_version_id) [unique]
+    (job_id, config_version_id) [unique, name: 'run_evaluations_job_config_key']
+    (job_id) [unique, name: 'run_evaluations_single_job_idx', note: 'partial: WHERE comparison_id IS NULL']
+    (comparison_id) [note: 'run_evaluations_comparison_ref_idx; WHERE comparison_id IS NOT NULL']
+  }
+  Note: '011: compare 작업은 구성마다 1행(job_id, config_version_id 유일), 비교 밖 작업(evaluate 등)은 job당 1행 유지(partial unique), comparison_id가 있으면 evaluation_set_id 필수, 세트 snapshot/purpose/source·비교 job/세트 일치 trigger. 기존 evaluate 행은 두 열 NULL. 불변 결과. 모델별 FeatureSet은 달라도 같은 평가 모집단/조건으로 비교; 미판정분모와 Rule/ML결과 명시. metric per-model manifest 참조 포함. 정책/feature변경시 다른 config 버전 평가 필요; 단순 신규 로그 도착으로 기존 평가 자동 무효화 없음.'
+}
+
+Table run_applications {
+  id uuid [pk]
+  operation application_kind [not null]
+  target_config_version_id uuid [not null]
+  previous_config_version_id uuid
+  expected_active_version_id uuid
+  expected_system_revision bigint [not null]
+  evaluation_id uuid
+  requested_by_actor_id text [not null]
+  requester_role audit_role [not null]
+  approved_at timestamptz [not null]
+  idempotency_key text
+  request_hash text [not null]
+  status application_status [not null]
+  lease_token uuid
+  lease_until timestamptz
+  worker_id text
+  gate_evidence jsonb [not null]
+  transition_audit jsonb [not null]
+  error_code text
+  created_at timestamptz [not null]
+  activated_at timestamptz
+  indexes {
+    (requested_by_actor_id, idempotency_key) [unique]
+  }
+  Note: '관리자 단일 승인/적용 요청, 서버 실제전환 성공 별도. restore도 같은 호환성/gate. evaluation NULL은 명시된 Rule-only/초기운영 등 허용 정책 근거 필요; 미평가 자동승인 아님. expected active/revision CAS·직렬화·fencing 필요.'
+}
+
+Table ops_system_state {
+  id smallint [pk]
+  active_config_version_id uuid
+  active_application_id uuid
+  revision bigint [not null]
+  detector_state jsonb [not null]
+  changed_at timestamptz [not null]
+  Note: '환경 한 개·기본 활성 묶음 한 세트. 준비 중에는 이전 actual active 유지; 실제 전환 확인 후 application 성공·pointer를 원자적 갱신. artifact 로드 실패를 활성 완료로 표시 금지. process 메모리와 DB 불일치 복구 검증 필요.'
+}
+
+Table run_process_decisions {
+  id uuid [pk]
+  event_sequence bigint [not null, unique, increment]
+  execution_id uuid [not null]
+  process_observation_id uuid [not null]
+  transaction_observation_id uuid
+  config_version_id uuid
+  input_manifest_hash text [not null]
+  input_as_of timestamptz
+  status decision_status [not null]
+  rule_status component_status [not null]
+  ml_status component_status [not null]
+  decision_code text
+  anomaly_score numeric
+  evidence jsonb [not null]
+  source_log_occurred_at timestamptz
+  decided_at timestamptz [not null]
+  decision_committed_at timestamptz
+  source_latency_ms numeric
+  latency_status measurement_status [not null]
+  published_at timestamptz
+  job_id uuid [unique]
+  input_manifest_id uuid
+  result_attempt_id uuid
+  result_lease_token uuid
+  indexes {
+    (execution_id, process_observation_id, config_version_id, input_manifest_hash) [unique]
+    (process_observation_id, decided_at, id) [name: 'run_process_decisions_observation_latest_idx', note: 'decided_at DESC, id DESC']
+    (decided_at, id) [name: 'run_process_decisions_decided_idx', note: '038 decision trend period range']
+    (decided_at, id) [name: 'run_process_decisions_signal_yes_idx', note: '038 partial: status <> unavailable AND evidence.anomalous = true']
+    (decided_at, id) [name: 'run_process_decisions_signal_unknown_idx', note: '038 partial: neither signal yes nor (complete AND evidence.anomalous = false), null-safe']
+    (id) [name: 'run_process_decisions_protocol_review_idx', note: '038 partial: evidence.protocolReview is an object']
+  }
+  Note: 'Existing job/manifest/attempt NULL rows remain legacy. v03 result checks current attempt/token/lease and fixed config/input/hash/as-of; content immutable after insert, published_at may update. Job success and result insert must share one transaction. 016: config_version_id NULL only for v04 job decisions (legacy CHECK, v03 trigger, no UPDATE to NULL); partial unique run_process_decisions_no_config_idx covers the NULL gap of the 4-column unique.'
+}
+
+Table ops_storage_measurements {
+  id uuid [pk]
+  storage_key text [not null]
+  filesystem_key text
+  target_kind text [not null]
+  status measurement_status [not null]
+  capacity_bytes bigint
+  used_bytes bigint
+  available_bytes bigint
+  database_bytes bigint
+  writer_access_verified boolean [not null]
+  warning_spec_version text [not null]
+  warning_state text [not null]
+  reason_code text
+  measured_at timestamptz [not null]
+  Note: 'PG/모델/snapshot 실제 저장소 측정, 같은 filesystem여유 중복 합산 안 함. writer UID/quota 확인·unknown/stale 상태, API writable layer 수치를 호스트 여유로 주장 금지. 경고값은 제안·자동삭제 없음.'
+}
+
+Table data_message_bodies {
+  observation_id uuid [pk]
+  source_id uuid [not null]
+  message_id text [not null]
+  collection_status body_collection_status [not null]
+  message_in text
+  message_out text
+  message_body text
+  field_states jsonb [not null]
+  representation body_representation [not null]
+  masking_policy_version text
+  access_policy_version text [not null]
+  retention_policy_version text [not null]
+  payload_hash text
+  payload_bytes bigint
+  error_code text
+  indexes {
+    (observation_id, source_id) [unique]
+  }
+  Note: 'B 관측/revision으로 append-only. 원천 EC_MESSAGE_BODY는 MESSAGE_ID PK·CLOB3개; PG text 제안. parent dedup/hash에 payload_hash·field_states·수집/표현 상태 반영하여 본문 변경 revision 구분. not_found는 조회 시점 결과, collected의 NULL/empty/present는 field_states로 구별. raw/masked 미확정 unknown. 미수집/실패는 source 행 확보 증거 아님. 본문 기본 API/로그/큐/XAI 자동 전달 없음.'
+}
+
+Table data_message_body_links {
+  id uuid [pk]
+  source_id uuid [not null]
+  body_observation_id uuid [not null]
+  message_observation_id uuid
+  assessment_revision bigint [not null]
+  status body_link_status [not null]
+  candidate_execution_count integer
+  input_as_of timestamptz [not null]
+  relation_contract_version text [not null]
+  evidence jsonb [not null]
+  assessed_at timestamptz [not null]
+  indexes {
+    (body_observation_id, assessment_revision) [unique]
+  }
+  Note: 'append-only 연결검사. 같은 source/batch·message_id·as_of에서 각 M 실행의 유효 revision 후보 검사. 0=unmatched, 복수 실행=ambiguous·M FK NULL. verified는 후보1·키/시점 검증 성공만, 첫/마지막 M 임의 연결 금지. 늦은 M/B는 새 검사 이력, 기존 M revision UPDATE 없음.'
+}
+
+Table run_input_manifests {
+  id uuid [pk]
+  source_id uuid [not null]
+  execution_id uuid [not null]
+  process_observation_id uuid [not null]
+  transaction_observation_id uuid
+  message_observation_refs jsonb [not null]
+  readiness jsonb [not null]
+  input_as_of timestamptz [not null]
+  contract_version text [not null]
+  content_hash text [not null]
+  created_at timestamptz [not null]
+  indexes {
+    (source_id, content_hash) [unique]
+    (id, process_observation_id, execution_id) [unique]
+    (id, content_hash) [unique]
+    (message_observation_refs) [note: 'run_input_manifests_messages_idx; USING gin']
+  }
+  Note: 'v03 immutable PROCESS/T/M exact observation revisions; persisted_at <= input_as_of. BODY excluded. Hash/schema verification is runtime-owned. JSON M references protected by observation guard.'
+}
+
+Table run_llm_results {
+  id uuid [pk]
+  job_id uuid [not null, unique]
+  kind job_kind [not null]
+  decision_id uuid
+  config_version_id uuid
+  evidence_version text [not null]
+  input_evidence_hash text [not null]
+  model_version text [not null]
+  prompt_version text [not null]
+  output_schema_version text [not null]
+  reuse_key text [not null, unique]
+  output jsonb [not null]
+  created_attempt_id uuid [not null]
+  lease_token uuid [not null]
+  completed_at timestamptz [not null]
+  Note: 'Only finalized validated LLM outputs. Kind/job/decision/config/version/reuse lineage checked, current owner/token required. Immutable successful result; runtime output validation and authorization remain required. 016: explain config_version_id NULL only when its decision and job config are NULL. 017: recommend_thresholds stored with decision_id NULL and config_version_id NULL. 027 [approved 11/14]: explain_protocol stored with config_version_id NULL and decision_id = job input_decision_id (alert target) or NULL.'
+}
+
+Table powercode_queue.detection_logs {
+  id uuid [pk]
+  payload jsonb [not null]
+  status text [not null, default: 'pending']
+  attempts integer [not null, default: 0]
+  available_at timestamptz [not null, default: `now()`]
+  lease_until timestamptz
+  lease_token uuid
+  created_at timestamptz [not null, default: `now()`]
+  completed_at timestamptz
+  last_error text
+  indexes {
+    (available_at, created_at) [note: 'detection_logs_ready_idx; WHERE status IN (pending, leased)']
+    (lease_until) [note: 'detection_logs_lease_idx; WHERE status = leased']
+  }
+  Note: '001 legacy physical queue unchanged; helper owns physical lease. New v03 detection jobs use run_jobs ownership, not mirrored here.'
+}
+
+Table powercode_queue.training_jobs {
+  id uuid [pk]
+  payload jsonb [not null]
+  status text [not null, default: 'pending']
+  attempts integer [not null, default: 0]
+  available_at timestamptz [not null, default: `now()`]
+  lease_until timestamptz
+  lease_token uuid
+  created_at timestamptz [not null, default: `now()`]
+  completed_at timestamptz
+  last_error text
+  indexes {
+    (available_at, created_at) [note: 'training_jobs_ready_idx; WHERE status IN (pending, leased)']
+    (lease_until) [note: 'training_jobs_lease_idx; WHERE status = leased']
+  }
+  Note: '001 legacy physical queue unchanged; existing trainer uses coordinated physical/job leases. It cannot consume v03 jobs unchanged.'
+}
+
+// 004_feature_pipeline: versioned feature calculation, measurements, labels and drift.
+Table powercode_queue.feature_observations {
+  id uuid [pk]
+  payload jsonb [not null]
+  status text [not null, default: 'pending']
+  attempts integer [not null, default: 0]
+  available_at timestamptz [not null, default: `clock_timestamp()`]
+  lease_until timestamptz
+  lease_token uuid
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  completed_at timestamptz
+  last_error text
+  indexes {
+    (available_at, created_at) [note: 'feature_observations_ready_idx; WHERE status IN (pending, leased)']
+  }
+  Note: '004_feature_pipeline physical queue between collection and detection feature calculation.'
+}
+
+Table data_feature_materializations {
+  observation_id uuid [not null]
+  feature_set_id uuid [not null]
+  input_manifest_hash text [not null]
+  values_json jsonb [not null]
+  missing_names jsonb [not null]
+  calculated_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (observation_id, feature_set_id, input_manifest_hash) [pk]
+    (feature_set_id, calculated_at) [name: 'data_feature_materializations_set_idx']
+  }
+  Note: '004_feature_pipeline. 관측 1개를 여러 승인 구성 FeatureSet으로 재계산한 불변 값(pipeline_immutable).'
+}
+
+Table ops_pipeline_measurements {
+  id uuid [pk]
+  observation_id uuid [not null]
+  stage text [not null]
+  config_version_id uuid
+  duration_ms numeric [not null]
+  measured_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (stage, measured_at) [name: 'ops_pipeline_measurements_stage_time_idx']
+  }
+  Note: '004_feature_pipeline. stage feature|detector|judgment_store 처리 시간 측정. 016: 구성 없는 v04 판정을 위해 detector 단계만 config_version_id NULL 허용. 031: stage judgment_store(판정 쓰기 트랜잭션 진입 → COMMIT 완료, Detector 단조 시계, 첫 판정 1건 = 1행, 판정 COMMIT 뒤 별도 트랜잭션) 추가, config_version_id NULL 허용 단계를 detector·judgment_store로.'
+}
+
+Table data_label_evidence {
+  id uuid [pk]
+  observation_id uuid [not null]
+  revision_no integer [not null]
+  label text [not null]
+  reason_code text [not null]
+  created_by_actor_id text [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (observation_id, revision_no) [unique]
+  }
+  Note: '004_feature_pipeline. 담당자가 근거 코드와 함께 입력한 정답 revision(normal|anomaly), 수집 상태로 추정하지 않음. 불변. 최신 조회 인덱스 data_label_evidence_latest_idx(observation_id, revision_no DESC).'
+}
+
+Table ops_feature_drift_measurements {
+  id uuid [pk]
+  config_version_id uuid [not null]
+  feature_set_id uuid [not null]
+  feature_name text [not null]
+  baseline_count bigint [not null]
+  recent_count bigint [not null]
+  baseline_missing_rate numeric
+  recent_missing_rate numeric
+  review_required boolean [not null]
+  reason_code text
+  measured_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (config_version_id, measured_at) [name: 'ops_feature_drift_latest_idx', note: 'measured_at DESC']
+  }
+  Note: '004_feature_pipeline. 구성·변수별 결측 drift 측정.'
+}
+
+// 005_research_runtime: optional window monitors.
+Table ops_window_monitors {
+  id uuid [pk]
+  source_id uuid [not null]
+  algorithm text [not null]
+  model_hash text [not null]
+  history_start timestamptz [not null]
+  lateness_seconds integer [not null]
+  synthetic_prior_accepted boolean [not null, default: false]
+  enabled boolean [not null, default: true]
+  last_error text
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, algorithm, model_hash, history_start) [unique]
+  }
+  Note: '005_research_runtime. algorithm if|kmeans 구간 감시 설정.'
+}
+
+Table run_window_decisions {
+  id uuid [pk]
+  monitor_id uuid [not null]
+  source_id uuid [not null]
+  stream_key text [not null]
+  adapter_type text [not null]
+  process_id text [not null]
+  window_start timestamptz [not null]
+  window_end timestamptz [not null]
+  model_hash text [not null]
+  input_hash text [not null]
+  margins jsonb [not null]
+  anomalies jsonb [not null]
+  evidence jsonb [not null]
+  decided_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (monitor_id, stream_key, window_start) [unique]
+    (decided_at) [name: 'window_decisions_latest_idx', note: 'decided_at DESC']
+  }
+  Note: '005_research_runtime. 구간 판정 결과.'
+}
+
+// 006_service_transition: LLM queues, API catalog/poll state, durable decision events.
+Table powercode_queue.llm_recommendation_jobs {
+  id uuid [pk]
+  payload jsonb [not null]
+  status text [not null, default: 'pending']
+  attempts integer [not null, default: 0]
+  available_at timestamptz [not null, default: `now()`]
+  lease_until timestamptz
+  lease_token uuid
+  created_at timestamptz [not null, default: `now()`]
+  completed_at timestamptz
+  last_error text
+  indexes {
+    (available_at, created_at) [note: 'LIKE training_jobs INCLUDING ALL; WHERE status IN (pending, leased)']
+    (lease_until) [note: 'LIKE training_jobs INCLUDING ALL; WHERE status = leased']
+  }
+  Note: '006 physical queue copied from training_jobs. recommend_feature/recommend_rule/recommend_methods/recommend_thresholds job IDs.'
+}
+
+Table powercode_queue.llm_explanation_jobs {
+  id uuid [pk]
+  payload jsonb [not null]
+  status text [not null, default: 'pending']
+  attempts integer [not null, default: 0]
+  available_at timestamptz [not null, default: `now()`]
+  lease_until timestamptz
+  lease_token uuid
+  created_at timestamptz [not null, default: `now()`]
+  completed_at timestamptz
+  last_error text
+  indexes {
+    (available_at, created_at) [note: 'LIKE training_jobs INCLUDING ALL; WHERE status IN (pending, leased)']
+    (lease_until) [note: 'LIKE training_jobs INCLUDING ALL; WHERE status = leased']
+  }
+  Note: '006 physical queue copied from training_jobs. explain job IDs. 027 [approved 11/14]: explain_protocol job IDs.'
+}
+
+Table ops_api_catalog {
+  source_id uuid [not null]
+  interface_id text [not null]
+  revision bigint [not null]
+  content_hash text [not null]
+  configuration jsonb [not null]
+  collected_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, interface_id, revision) [pk]
+    (source_id, interface_id, content_hash) [unique]
+  }
+  Note: '006. 제한된 인터페이스 카탈로그 revision, 연결 파라미터·SQL·payload·자격증명 없음. 불변.'
+}
+
+Table ops_api_poll_state {
+  source_id uuid [not null]
+  endpoint text [not null]
+  checkpoint jsonb [not null, default: `'{}'::jsonb`]
+  last_success_at timestamptz
+  last_attempt_at timestamptz
+  error_code text
+  indexes {
+    (source_id, endpoint) [pk]
+  }
+  Note: '006. 원천 API endpoint별 polling checkpoint.'
+}
+
+Table run_decision_events {
+  id bigint [pk, increment]
+  decision_id uuid [unique]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  event_kind text [not null]
+  interim_id uuid [unique]
+  Note: '006, 012 확장. 최종 판정 1건당 final 1이벤트, 중간 판정 기록 1건당 1이벤트(event_kind = 기록 kind). final ⇔ decision_id 있음·interim_id 없음, 그 외 반대(CHECK). (interim_id, event_kind) → run_decision_interims(id, kind)로 종류 일치. advisory lock(81736,0) 직렬화, GENERATED ALWAYS identity 순번 1개가 SSE 커서 원본, 불변. 012 이전 행은 event_kind final.'
+}
+
+Table run_job_snapshots {
+  job_id uuid [pk]
+  snapshot_id uuid [not null]
+  Note: '006. 작업이 만든/고정한 snapshot 연결. 불변.'
+}
+
+// 007_api_collection_metrics.
+Table data_api_snapshots {
+  id uuid [pk]
+  source_id uuid [not null]
+  endpoint text [not null]
+  content_hash text [not null]
+  values_json jsonb [not null]
+  mapping_status text [not null]
+  item_count integer [not null]
+  received_at timestamptz [not null]
+  stored_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, endpoint, content_hash) [unique]
+  }
+  Note: '007/009. 원천 API 응답 snapshot(검증된 실행/관측 아님). mapping_status catalog|monitoring_contract_required|mapped-arrival-snapshot-v1. 불변.'
+}
+
+Table ops_api_poll_samples {
+  id uuid [pk]
+  source_id uuid [not null]
+  endpoint text [not null]
+  started_at timestamptz [not null]
+  finished_at timestamptz [not null]
+  duration_ms float8 [not null]
+  db_commit_ms float8
+  http_status integer
+  response_code text
+  error_code text
+  response_bytes integer [not null]
+  item_count integer
+  snapshot_id uuid
+  snapshot_created boolean
+  poll_interval_seconds float8 [not null]
+  source_latency_ms float8
+  recorded_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, endpoint, started_at) [name: 'api_poll_samples_time_idx', note: 'started_at DESC']
+  }
+  Note: '007. polling 지연 표본. source_latency_ms는 원천 시각 검증 전 NULL 고정. 불변.'
+}
+
+// 008_demo_replay.
+Table ops_demo_runs {
+  id uuid [pk]
+  run_key text [not null, unique]
+  source_id uuid [not null, unique]
+  input_kind text [not null]
+  origin_source_id uuid
+  status text [not null]
+  record_count integer [not null, default: 0]
+  baseline_count integer [not null, default: 0]
+  input_hash text
+  feature_set_id uuid
+  train_job_id uuid
+  config_version_id uuid
+  preparation_spec jsonb [not null]
+  error_code text
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  ready_at timestamptz
+  Note: '008. 데모 재생 입력 준비(postgres|csv), loading|preparing|ready|failed. ready 후 고정.'
+}
+
+Table data_demo_inputs {
+  run_id uuid [not null]
+  sequence integer [not null]
+  execution_group text [not null]
+  origin_observation_id uuid
+  values_json jsonb [not null]
+  label text
+  content_hash text [not null]
+  indexes {
+    (run_id, sequence) [pk]
+  }
+  Note: '008. 데모 입력 행. 불변.'
+}
+
+Table ops_demo_passes {
+  id uuid [pk]
+  run_id uuid [not null]
+  pass_key text [not null]
+  rate float8 [not null]
+  repeat_count integer [not null]
+  total_count bigint [not null]
+  next_sequence bigint [not null, default: 0]
+  status text [not null]
+  started_at timestamptz [not null, default: `clock_timestamp()`]
+  finished_at timestamptz
+  error_code text
+  indexes {
+    (run_id, pass_key) [unique]
+  }
+  Note: '008. 재생 회차, 설정 고정·진행 위치만 갱신.'
+}
+
+Table data_demo_deliveries {
+  pass_id uuid [not null]
+  sequence bigint [not null]
+  input_sequence integer [not null]
+  observation_id uuid [not null, unique]
+  job_id uuid [not null, unique]
+  sent_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (pass_id, sequence) [pk]
+  }
+  Note: '008. 재생으로 만든 관측·탐지 작업 연결. 불변.'
+}
+
+// 009_switchable_inputs: manual API/CSV input switching.
+Table data_input_replays {
+  id uuid [pk]
+  source_id uuid [not null]
+  replay_key text [not null]
+  status text [not null]
+  record_count bigint [not null, default: 0]
+  layer_counts jsonb [not null, default: `'{}'::jsonb`]
+  manifest_hash text
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, replay_key) [unique]
+  }
+  Note: '009. CSV 재생 입력 묶음 loading|ready|failed, ready 후 고정.'
+}
+
+Table data_input_replay_rows {
+  replay_id uuid [not null]
+  position bigint [not null]
+  layer source_layer [not null]
+  values_json jsonb [not null]
+  content_hash text [not null]
+  indexes {
+    (replay_id, position) [pk]
+  }
+  Note: '009. CSV 재생 행. 불변.'
+}
+
+Table ops_input_runs {
+  id uuid [pk]
+  source_id uuid [not null]
+  mode text [not null]
+  replay_id uuid
+  settings jsonb [not null]
+  status text [not null]
+  next_position bigint [not null, default: 0]
+  accepted_count bigint [not null, default: 0]
+  duplicate_count bigint [not null, default: 0]
+  unidentified_count bigint [not null, default: 0]
+  last_error text
+  last_attempt_at timestamptz
+  last_success_at timestamptz
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, created_at) [name: 'input_runs_source_idx', note: 'created_at DESC']
+  }
+  Note: '009. api|csv 입력 실행, 해석 고정·checkpoint 후퇴 금지. csv면 replay_id 필수.'
+}
+
+Table ops_input_controls {
+  source_id uuid [pk]
+  mode text [not null, default: 'paused']
+  revision bigint [not null, default: 0]
+  run_id uuid
+  config_version_id uuid
+  updated_by_actor_id text [not null]
+  updated_at timestamptz [not null, default: `clock_timestamp()`]
+  worker_heartbeat_at timestamptz
+  Note: '009. source별 수동 입력 전환 상태 paused|api|csv.'
+}
+
+Table data_input_origins {
+  observation_id uuid [pk]
+  run_id uuid [not null]
+  mode text [not null]
+  position bigint
+  namespace text [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  ingest_phase text [note: '030: live|initial|replay(csv), 030 이전 행 NULL. CHECK NOT VALID']
+  indexes {
+    (run_id) [name: 'input_origins_run_idx']
+  }
+  Note: '009. 관측의 입력 출처(api|csv). 불변. 030 ingest_phase(지연 표본은 live만).'
+}
+
+// 011_config_comparison_recommendation: evaluation sets and configuration comparisons (#74/#78).
+Table data_evaluation_sets {
+  id uuid [pk]
+  job_id uuid [not null, unique]
+  source_id uuid [not null]
+  snapshot_id uuid [not null]
+  purpose split_role [not null]
+  display_name text [not null]
+  synthetic_request jsonb
+  synthetic_profile_binding jsonb
+  generation jsonb
+  content_hash text
+  artifact_relative_path text [unique]
+  status text [not null, default: 'queued']
+  error_code text
+  created_by_actor_id text [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  ready_at timestamptz
+  indexes {
+    (source_id, created_at) [name: 'data_evaluation_sets_source_idx', note: 'created_at DESC']
+  }
+  Note: 'evaluation-set-v1. evaluation_set job이 만드는 불변 평가 모집단. INSERT는 queued·미정 열 NULL만, queued→ready|failed 1회 전환, 이후 UPDATE 금지·DELETE는 상태 무관 금지. ready는 generation/content_hash/ready_at 필수, failed는 error_code 필수. purpose validation|test, ready non-prepared snapshot만. 작업 failed 전환 시 queued 세트 failed 동기화 trigger. artifact 경로 evaluation-sets/<id>/<content_hash>.json.'
+}
+
+Table run_config_comparisons {
+  id uuid [pk]
+  job_id uuid [not null, unique]
+  evaluation_set_id uuid [not null]
+  source_id uuid [not null]
+  baseline_config_version_id uuid
+  active_revision bigint [not null]
+  status text [not null]
+  summary jsonb [not null]
+  completed_at timestamptz [not null]
+  indexes {
+    (evaluation_set_id, completed_at) [name: 'run_config_comparisons_set_idx', note: 'completed_at DESC']
+    (source_id, completed_at) [name: 'run_config_comparisons_source_idx', note: 'completed_at DESC']
+  }
+  Note: 'config-comparison-v1. compare job 완료 트랜잭션에서 1회 INSERT(status succeeded|failed, summary에 replacementRecommendation), 이후 UPDATE·DELETE 금지. ready 세트·같은 source·baseline source 일치 trigger. stale은 저장하지 않고 조회 시 파생.'
+}
+
+// 012_decision_interims: Detector interim decision records (#78 B).
+Table run_decision_interims {
+  id uuid [pk]
+  job_id uuid [not null]
+  attempt_id uuid [not null]
+  seq integer [not null]
+  kind text [not null]
+  lease_token uuid
+  evidence_version text
+  superseded_by_attempt_id uuid
+  reason_code text
+  payload jsonb [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (attempt_id, seq) [unique]
+    (id, kind) [unique]
+    (attempt_id) [unique, name: 'run_decision_interims_first_idx', note: 'partial: WHERE kind = first_anomaly']
+    (attempt_id) [unique, name: 'run_decision_interims_closed_idx', note: 'partial: WHERE kind IN (superseded, no_final)']
+    (job_id, created_at) [name: 'run_decision_interims_job_idx']
+  }
+  Note: '최종 판정 행 이전의 append-only 기록. kind first_anomaly|evidence_added(Detector, 현재 시도·유효 lease·token, lease_token·evidence_version 필수)|superseded(새 시도의 첫 이상 또는 판정 행과 같은 TX)|no_final(detect 작업 failed 전환과 같은 TX). 대체됨·최종 없음은 소유자 SECURITY DEFINER 트리거만 기록. seq·created_at은 DB 부여, 판정 행 뒤 기록 금지, 닫힌 시도 기록 금지, 불변. 같은 작업에 no_final이 있으면 판정 행 INSERT 거부. payload object(내용은 Detector evidence 계약).'
+}
+
+// 014_analysis_workflow (#105). 대상 = detect 작업이 있으면 job_id, 작업 없는 이전 형식 판정이면 decision_id(정확히 하나).
+Table run_decision_workflow_events {
+  id uuid [pk]
+  job_id uuid
+  decision_id uuid
+  seq integer [not null]
+  from_state text [not null]
+  to_state text [not null]
+  actor_id text [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (job_id, seq) [unique]
+    (decision_id, seq) [unique]
+  }
+  Note: '014. 이상 분석 처리 상태 변경 이력, append-only(API SELECT·INSERT 권한만). 상태 detected|open|resolved, 허용 전환 CHECK(detected→open·resolved, open→detected·resolved, resolved→detected). 현재 상태 = 대상별 최대 seq 행의 to_state, 행 없음 = detected. 판정 값 불변.'
+}
+
+Table run_decision_feedback {
+  id uuid [pk]
+  job_id uuid
+  decision_id uuid
+  kind text [not null]
+  reason text [not null]
+  actor_id text [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  outcome text
+  supersedes_id uuid
+  origin_id uuid
+  indexes {
+    (job_id, created_at) [name: 'run_decision_feedback_job_idx', note: 'partial: WHERE job_id IS NOT NULL']
+    (decision_id, created_at) [name: 'run_decision_feedback_decision_idx', note: 'partial: WHERE decision_id IS NOT NULL']
+    supersedes_id [unique, name: 'run_decision_feedback_supersedes_uniq', note: 'partial: WHERE supersedes_id IS NOT NULL']
+  }
+  Note: '014. 조사·조치 기록, append-only(API SELECT·INSERT 권한만). kind action|suspected-false-positive|insufficient-evidence, reason 1~2000자. 029 outcome = 확인 결과 actual-anomaly(실제 이상)|normal(정상)|undetermined(판단 불가), NULL = 미입력. 032 수정 = 정정 행 추가: supersedes_id = 직전 판본, origin_id = 최초 기록(최초 기록은 둘 다 NULL, CHECK run_decision_feedback_correction_check로 함께 있거나 함께 없음), 현재 판본 = 가리키는 행이 없는 행. 확정 라벨·학습 입력 아님(Trainer·LLM·Detector 권한 없음).'
+}
+
+Table run_decision_reads {
+  job_id uuid
+  decision_id uuid
+  actor_id text [not null]
+  read_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (job_id, actor_id) [unique]
+    (decision_id, actor_id) [unique]
+  }
+  Note: '014. 사용자별 마지막 열람 시각(대상·사용자당 1행, 다시 열면 read_at 갱신). 미확인 = 행 없음 또는 read_at < 판정 항목 시각.'
+}
+
+// 015_rule_set_revisions (#110). append-only: 문장 단위 트리거가 UPDATE·DELETE·TRUNCATE 거부. 현재 값 = 표별 최대 revision 행.
+// 저장은 API가 pg_advisory_xact_lock(81739, 0)으로 직렬화. 일관 읽기는 뷰 ops_operational_state(SQL 원본, DBML 표 아님).
+Table ops_rule_set_revisions {
+  revision bigint [pk]
+  content_hash text [not null]
+  snapshot jsonb [not null]
+  changes jsonb [not null]
+  summary jsonb [not null]
+  note text
+  restored_from_revision bigint
+  saved_by_actor_id text [not null]
+  saved_at timestamptz [not null, default: `clock_timestamp()`]
+  content_hash_version smallint [not null, default: 2]
+  Note: '015·016. 룰 세트 리비전(rule-set.md). revision ≥ 0, r0 = 마이그레이션 시드(하드룰 2개 켬·소프트룰 없음, saved_by_actor_id system, content_hash_version 1), r1 = 016 시스템 행(하드룰 4개 켬, 버전 2), 이후 저장 기본값 2. content_hash_version 허용 값 1·2(016), 020 이후 1·2·3(v3 = 관계 규칙·소프트룰 범위 포함, 규칙은 API·Detector 계약), 039 이후 1~4(v4 = 창 변화 규칙), 040 이후 1~5(v5 = 프로토콜 단계 구성 항목·protocolOptions), 기본값은 계속 2. content_hash 소문자 hex 64, snapshot = hardRules[]·softRules[] 전체, restored_from_revision은 자기 참조·revision 미만. API SELECT·INSERT, Detector SELECT.'
+}
+
+Table ops_active_model_set_revisions {
+  revision bigint [pk]
+  snapshot jsonb [not null]
+  changes jsonb [not null]
+  note text
+  restored_from_revision bigint
+  changed_by_actor_id text [not null]
+  changed_at timestamptz [not null, default: `clock_timestamp()`]
+  Note: '015. 활성 모델 집합 리비전(model-version.md). revision ≥ 0, r0 = 빈 집합 시드 행. snapshot = {models: [...]}, restored_from_revision은 자기 참조·revision 미만. API SELECT·INSERT, Detector SELECT.'
+}
+
+Table ops_detection_policy_revisions {
+  revision bigint [pk]
+  policy jsonb [not null]
+  note text
+  restored_from_revision bigint
+  saved_by_actor_id text [not null]
+  saved_at timestamptz [not null, default: `clock_timestamp()`]
+  Note: '015. 판정 정책 리비전(model-version.md 운영 설정). revision ≥ 1, 행 없음 = 리비전 0(내장 기본 정책). restored_from_revision은 자기 참조·revision 미만. API SELECT·INSERT, Detector SELECT.'
+}
+
+Table run_config_comparison_items {
+  comparison_id uuid [not null]
+  config_version_id uuid [not null]
+  role text [not null]
+  status text [not null]
+  error_code text
+  evaluation_id uuid
+  indexes {
+    (comparison_id, config_version_id) [pk]
+    (comparison_id) [unique, name: 'run_config_comparison_items_active_idx', note: 'partial: WHERE role = active']
+    (evaluation_id) [unique, name: 'run_config_comparison_items_evaluation_idx', note: 'partial: WHERE evaluation_id IS NOT NULL']
+  }
+  Note: '구성별 비교 항목 role active|candidate, status succeeded(evaluation 필수·error 없음)|failed(evaluation 없음·error 필수). active는 baseline 구성과 일치, 비교당 최대 1개(partial unique). evaluation은 같은 comparison 행. 불변.'
+}
+
+Ref: ops_collection_checkpoints.source_id > ops_sources.id
+Ref: data_executions.source_id > ops_sources.id
+Ref: data_observations.source_id > ops_sources.id
+Ref: data_observations.checkpoint_id >? ops_collection_checkpoints.id
+Ref: data_observations.(execution_id, source_id, layer) >? data_executions.(id, source_id, layer)
+Ref: data_observations.id - data_transactions.observation_id
+Ref: data_observations.id - data_processes.observation_id
+Ref: data_processes.transaction_observation_id >? data_transactions.observation_id
+Ref: data_observations.id - data_messages.observation_id
+Ref: data_messages.process_observation_id >? data_processes.observation_id
+Ref: data_snapshots.source_id > ops_sources.id
+Ref: data_prepared_datasets.source_id > ops_sources.id
+Ref: data_prepared_datasets.(snapshot_id, source_id) > data_snapshots.(id, source_id)
+Ref: data_prepared_datasets.created_job_id > run_jobs.id
+Ref: data_snapshot_members.parent_transaction_observation_id >? data_transactions.observation_id
+Ref: data_snapshot_members.(snapshot_id, source_id) > data_snapshots.(id, source_id)
+Ref: data_snapshot_members.(observation_id, source_id) > data_observations.(id, source_id)
+Ref: ml_feature_set_members.feature_set_id > ml_feature_sets.id
+Ref: ml_feature_set_members.feature_version_id > ml_feature_versions.id
+Ref: ml_config_versions.base_version_id >? ml_config_versions.id
+Ref: ml_config_versions.source_id > ops_sources.id
+Ref: ml_config_models.config_version_id > ml_config_versions.id
+Ref: ml_config_models.feature_set_id >? ml_feature_sets.id
+Ref: ml_config_rules.config_version_id > ml_config_versions.id
+Ref: ml_config_rules.rule_version_id > ml_rule_versions.id
+Ref: run_jobs.input_config_version_id >? ml_config_versions.id
+Ref: run_jobs.input_snapshot_id >? data_snapshots.id
+Ref: run_jobs.result_config_version_id >? ml_config_versions.id
+Ref: run_job_attempts.job_id > run_jobs.id
+Ref: ml_artifacts.snapshot_id >? data_snapshots.id
+Ref: ml_artifacts.feature_set_id >? ml_feature_sets.id
+Ref: ml_artifacts.fit_artifact_id >? ml_artifacts.id
+Ref: ml_artifacts.created_job_id >? run_jobs.id
+Ref: run_evaluations.job_id > run_jobs.id
+Ref: run_evaluations.config_version_id > ml_config_versions.id
+Ref: run_evaluations.snapshot_id > data_snapshots.id
+Ref: run_applications.target_config_version_id > ml_config_versions.id
+Ref: run_applications.previous_config_version_id >? ml_config_versions.id
+Ref: run_applications.expected_active_version_id >? ml_config_versions.id
+Ref: run_applications.(evaluation_id, target_config_version_id) >? run_evaluations.(id, config_version_id)
+Ref: ops_system_state.active_config_version_id >? ml_config_versions.id
+Ref: ops_system_state.active_application_id >? run_applications.id
+Ref: run_process_decisions.execution_id > data_executions.id
+Ref: run_process_decisions.process_observation_id > data_processes.observation_id
+Ref: run_process_decisions.transaction_observation_id >? data_transactions.observation_id
+Ref: run_process_decisions.config_version_id > ml_config_versions.id
+Ref: run_process_decisions.(process_observation_id, execution_id) > data_observations.(id, execution_id)
+Ref: data_observations.id - data_message_bodies.observation_id
+Ref: data_message_bodies.source_id > ops_sources.id
+Ref: data_observations.(id, source_id) - data_message_bodies.(observation_id, source_id)
+Ref: data_message_body_links.source_id > ops_sources.id
+Ref: data_message_body_links.body_observation_id > data_message_bodies.observation_id
+Ref: data_message_body_links.message_observation_id >? data_messages.observation_id
+Ref: data_message_body_links.(body_observation_id, source_id) > data_message_bodies.(observation_id, source_id)
+Ref: data_message_body_links.(message_observation_id, source_id) >? data_observations.(id, source_id)
+Ref: run_input_manifests.source_id > ops_sources.id
+Ref: run_input_manifests.execution_id > data_executions.id
+Ref: run_input_manifests.process_observation_id > data_processes.observation_id
+Ref: run_input_manifests.transaction_observation_id >? data_transactions.observation_id
+Ref: run_input_manifests.(process_observation_id, execution_id) > data_observations.(id, execution_id)
+Ref: run_input_manifests.(process_observation_id, source_id) > data_observations.(id, source_id)
+Ref: run_input_manifests.(transaction_observation_id, source_id) >? data_observations.(id, source_id)
+Ref: run_jobs.id - run_llm_results.job_id
+Ref: run_llm_results.decision_id >? run_process_decisions.id
+Ref: run_llm_results.config_version_id >? ml_config_versions.id
+// Composite FK display: child job_id is individually UNIQUE; no redundant composite index.
+Ref: run_llm_results.(created_attempt_id, job_id) > run_job_attempts.(id, job_id)
+Ref: run_jobs.input_manifest_id >? run_input_manifests.id
+Ref: run_jobs.input_decision_id >? run_process_decisions.id
+Ref: run_jobs.id ?- run_process_decisions.job_id
+Ref: ml_artifacts.model_input_artifact_id >? ml_artifacts.id
+Ref: data_snapshots.manifest_artifact_id >? ml_artifacts.id
+Ref: ml_config_models.model_artifact_id >? ml_artifacts.id
+Ref: ml_config_models.fit_artifact_id >? ml_artifacts.id
+Ref: run_jobs.result_artifact_id >? ml_artifacts.id
+// Composite FK display: child id is its PK; optional current attempt, no redundant composite index.
+Ref: run_jobs.(current_attempt_id, id) >? run_job_attempts.(id, job_id)
+Ref: ml_artifacts.(created_attempt_id, created_job_id) >? run_job_attempts.(id, job_id)
+Ref: run_process_decisions.(input_manifest_id, process_observation_id, execution_id) >? run_input_manifests.(id, process_observation_id, execution_id)
+Ref: run_process_decisions.(input_manifest_id, input_manifest_hash) >? run_input_manifests.(id, content_hash)
+// Composite FK display: child job_id is individually UNIQUE; legacy NULL is allowed.
+Ref: run_process_decisions.(result_attempt_id, job_id) >? run_job_attempts.(id, job_id)
+// 004_feature_pipeline .. 009 refs
+Ref: data_feature_materializations.observation_id > data_observations.id
+Ref: data_feature_materializations.feature_set_id > ml_feature_sets.id
+Ref: ops_pipeline_measurements.observation_id > data_observations.id
+Ref: ops_pipeline_measurements.config_version_id > ml_config_versions.id
+Ref: data_label_evidence.observation_id > data_observations.id
+Ref: ops_feature_drift_measurements.config_version_id > ml_config_versions.id
+Ref: ops_feature_drift_measurements.feature_set_id > ml_feature_sets.id
+Ref: ops_window_monitors.source_id > ops_sources.id
+Ref: run_window_decisions.monitor_id > ops_window_monitors.id
+Ref: run_window_decisions.source_id > ops_sources.id
+Ref: ops_api_catalog.source_id > ops_sources.id
+Ref: ops_api_poll_state.source_id > ops_sources.id
+Ref: run_process_decisions.id ?- run_decision_events.decision_id
+Ref: run_jobs.id - run_job_snapshots.job_id
+Ref: run_job_snapshots.snapshot_id > data_snapshots.id
+Ref: data_api_snapshots.source_id > ops_sources.id
+Ref: ops_api_poll_samples.source_id > ops_sources.id
+Ref: ops_api_poll_samples.snapshot_id >? data_api_snapshots.id
+Ref: ops_sources.id - ops_demo_runs.source_id
+Ref: ops_demo_runs.feature_set_id >? ml_feature_sets.id
+Ref: ops_demo_runs.train_job_id >? run_jobs.id
+Ref: ops_demo_runs.config_version_id >? ml_config_versions.id
+Ref: data_demo_inputs.run_id > ops_demo_runs.id
+// 019_incidents. Cross-transaction incident grouping (layer C): Detector writes, API reads.
+// append-only: statement-level triggers reject UPDATE·DELETE·TRUNCATE; grants SELECT·INSERT (Detector), SELECT (API).
+// Detector serializes grouping with pg_try_advisory_xact_lock(81741, 0) (skips the run when not acquired). added_by_run FKs are DEFERRABLE INITIALLY DEFERRED (SQL only): the run row is inserted last.
+Table run_incident_runs {
+  id uuid [pk]
+  source_id uuid [not null]
+  criteria_version text [not null]
+  cursor_from bigint [not null]
+  cursor_to bigint [not null]
+  added_members integer [not null]
+  opened_incidents integer [not null]
+  merged_incidents integer [not null]
+  started_at timestamptz [not null]
+  finished_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, criteria_version, cursor_to) [name: 'run_incident_runs_cursor_idx', note: 'cursor_to DESC; last cursor lookup']
+  }
+  Note: '019. Detector 주기 실행 1회 = 1행, 실행 트랜잭션 끝에 INSERT. cursor_from·cursor_to = 읽은 run_decision_events.id 범위(cursor_from ≥ 0, cursor_to ≥ cursor_from). run_decision_events.id는 006·012 트리거가 advisory lock(81736,0) 아래에서 붙이는 GENERATED identity라 id 순서 = 커밋 순서. 건수 3종 ≥ 0, finished_at ≥ started_at.'
+}
+
+Table run_incidents {
+  id uuid [pk]
+  source_id uuid [not null]
+  criteria jsonb [not null]
+  criteria_version text [not null]
+  group_key text [not null]
+  time_basis text [not null]
+  opened_at timestamptz [not null]
+  continues_from uuid
+  added_by_run uuid [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, criteria_version, group_key, opened_at) [unique, name: 'run_incidents_identity_key']
+    (source_id, opened_at, id) [name: 'run_incidents_recent_idx', note: 'opened_at DESC, id DESC; WebUI 최근 장애 목록·상세']
+    (continues_from) [unique, name: 'run_incidents_continues_idx', note: 'partial: WHERE continues_from IS NOT NULL']
+  }
+  Note: '019. 장애 묶음. criteria = 묶음 기준 객체(시간 창·허브·채널·응답 코드), time_basis process_time_raw|decided_at|source_log_occurred_at, opened_at = 첫 구성원 발생 시각. (source_id, criteria_version, group_key, opened_at) UNIQUE로 멱등 생성. continues_from = 1시간 구간으로 끊긴 앞 구간(자기 참조 금지, 앞 구간당 다음 구간 1개). 끝 시각·구성원 수·해제 여부는 저장하지 않고 읽을 때 계산. 사건 묶음 코드는 run_process_decisions.source_log_occurred_at·decision_committed_at을 읽지 않는다. Detector는 source_log_occurred_at을 지연 measured 판정에만 채우고(detection-decision.md 18절, 그 밖 NULL) decision_committed_at은 쓰지 않는다(NULL). run_process_decisions에 decided_at으로 시작하는 인덱스가 없음.'
+}
+
+Table run_incident_members {
+  decision_id uuid [pk]
+  incident_id uuid [not null]
+  occurred_at timestamptz [not null]
+  occurred_basis text [not null]
+  added_at timestamptz [not null, default: `clock_timestamp()`]
+  added_by_run uuid [not null]
+  indexes {
+    (incident_id, occurred_at) [name: 'run_incident_members_incident_idx']
+  }
+  Note: '019. 판정 1건은 최대 1개 묶음(decision_id PK, Detector는 ON CONFLICT (decision_id) DO NOTHING). occurred_at = 묶음에 쓴 시각, occurred_basis process_time_raw|decided_at|source_log_occurred_at = 그 시각의 출처(원문 시각 해석 실패 시 decided_at 대체). 읽기 기준(DB 강제 아님): 실행별 최신 판정 = PARTITION BY d.execution_id ORDER BY o.revision_no DESC NULLS LAST, d.decided_at DESC, d.event_sequence DESC.'
+}
+
+Table run_incident_events {
+  id bigint [pk, increment]
+  incident_id uuid [not null]
+  kind text [not null]
+  target_incident_id uuid
+  added_by_run uuid [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (incident_id) [unique, name: 'run_incident_events_merged_idx', note: 'partial: WHERE kind = merged_into']
+  }
+  Note: '019. 병합 기록, kind merged_into만(text + CHECK). merged_into는 target 필수·target ≠ incident, 묶음당 1건. 대상이 이미 병합되지 않았는지는 Detector가 advisory lock(81741,0) 안에서 확인(트리거 없음). GENERATED ALWAYS identity.'
+}
+
+// 022_user_settings_notifications. Per-user settings and notification read state (WebUI), API only (no FK: accounts live in the API file store).
+// Notification items are derived at read time from run_decision_events, decisions, interims and incidents; read state is stored as run_decision_events.id sequence numbers.
+Table ops_user_notification_settings {
+  actor_id text [pk]
+  decision_basis text [not null]
+  min_risk_level text [not null]
+  include_unrated boolean [not null]
+  updated_at timestamptz [not null, default: `clock_timestamp()`]
+  window_days integer [not null, default: 7]
+  include_jobs boolean [not null, default: true]
+  include_trend boolean [not null, default: true]
+  Note: '022. 알림 설정(사용자당 1행, 행 없음 = 기본값 interim·info·true·7·true). decision_basis interim|final_any|final_complete, min_risk_level info|warning|critical. actor_id = 인증 계정 id 문자열(1~128자). 026 window_days = 알림 조회 기간(일, 1~30, 기본 7). 028 include_jobs = 작업 알림 켜기(관리자만 적용). 035 include_trend = 시계열 알림 켜기(모든 사용자, include_unrated=true일 때만 보임).'
+}
+
+Table ops_user_widget_layouts {
+  actor_id text [not null]
+  screen text [not null]
+  layout jsonb [not null]
+  updated_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (actor_id, screen) [pk]
+  }
+  Note: '022. 화면별 위젯 배치 문서. screen operations_overview만, layout = API가 검사한 객체(16KB 이하).'
+}
+
+Table ops_user_notification_cursors {
+  actor_id text [pk]
+  read_through bigint [not null]
+  updated_at timestamptz [not null, default: `clock_timestamp()`]
+  jobs_read_through timestamptz
+  trend_read_through timestamptz
+  Note: '022. 모두 읽음 순번(run_decision_events.id 기준, ≥ 0). 알림 순번이 이 값 이하인 항목은 읽음. 028 jobs_read_through = 작업 알림 모두 읽음 경계(종료 시각, NULL = 없음). 035 trend_read_through = 시계열 알림 모두 읽음 경계(구간 opened_at, NULL = 없음).'
+}
+
+Table ops_user_notification_reads {
+  actor_id text [not null]
+  item_key text [not null]
+  read_seq bigint [not null]
+  read_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (actor_id, item_key) [pk]
+  }
+  Note: '022. 항목별 읽음. item_key incident:|job:|decision:<uuid>, 그 항목의 알림 순번이 read_seq 이하이면 읽음. API가 모두 읽음 순번 이하·조회 범위 밖 행을 지운다.'
+}
+
+Table ops_protocol_alert_keeps {
+  alert_key text [pk]
+  interface_id text [not null]
+  path_key text [not null]
+  kept_through_seq bigint [not null]
+  decision_id uuid
+  kept_by_actor_id text [not null]
+  kept_at timestamptz [not null, default: `clock_timestamp()`]
+  Note: '023. 프로토콜 알림 [이상 유지](시스템 전역, 추가만). alert_key protocol:<sha256 64 hex>, path_key 원래 pathKey(빈 문자열 = 경로 없는 미등록 인터페이스 알림). kept_through_seq 뒤로는 같은 묶음을 다시 알리지 않는다. Detector는 읽지 않음.'
+}
+
+Table ops_user_protocol_alert_reads {
+  actor_id text [not null]
+  item_key text [not null]
+  read_seq bigint [not null]
+  read_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (actor_id, item_key) [pk]
+  }
+  Note: '023. 프로토콜 알림 항목별 읽음(022 항목 읽음과 같은 규칙). item_key protocol:<sha256 64 hex>.'
+}
+
+// 030_collector_metrics. System resource samples (Collector resources service, 60 s, 24 h retention), API reads only.
+Table ops_resource_measurements {
+  id uuid [pk]
+  scope text [not null, note: 'host_proc_unverified|host']
+  cpu_status measurement_status [not null]
+  cpu_percent float8
+  cpu_reason_code text
+  sample_interval_ms float8
+  memory_status measurement_status [not null]
+  memory_used_bytes bigint
+  memory_total_bytes bigint
+  memory_reason_code text
+  measured_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (measured_at) [name: 'ops_resource_measurements_time_idx']
+  }
+  Note: '030. CPU(/proc/stat 두 표본 차이)·메모리(/proc/meminfo) 지표별 상태. 측정 불가 = 값 NULL + 사유 코드. contracts/collector-metrics.md 4절.'
+}
+
+// 028_job_notifications. Job notification (train/compare finished) read marks, API only (no FK to run_jobs: the API prunes rows).
+Table ops_user_job_notification_reads {
+  actor_id text [not null]
+  job_id uuid [not null]
+  read_through timestamptz [not null]
+  read_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (actor_id, job_id) [pk]
+  }
+  Note: '028. 작업 알림 항목별 읽음. 그 작업의 finished_at이 read_through 이하이면 읽음. API가 모두 읽음 경계 이하·30일보다 오래된 작업의 행을 지운다.'
+}
+
+// 033_email_alerts. Email alerts (contracts/email-alerts.md), API only. FKs only among the new tables (no FK to run_incidents).
+Table ops_email_alert_settings {
+  id smallint [pk]
+  enabled boolean [not null]
+  notify_incidents boolean [not null]
+  notify_decisions boolean [not null]
+  min_risk_level text [not null]
+  recipients jsonb [not null]
+  smtp_host text
+  smtp_port integer
+  smtp_security text
+  smtp_username text
+  smtp_password_enc text
+  from_address text
+  public_base_url text
+  smtp_changed_at timestamptz [not null, default: `clock_timestamp()`]
+  transport_checked_at timestamptz
+  transport_result text
+  transport_error_code text
+  updated_by_actor_id text [not null]
+  updated_at timestamptz [not null, default: `clock_timestamp()`]
+  Note: '033. 시스템 전역 메일 알림 설정 1행(id=1). smtp_port 25|465|587|2525, smtp_security tls|starttls(평문 없음), smtp_password_enc = API가 AES-256-GCM으로 암호화한 v1 문자열(키는 DB 밖). 켜기는 SMTP·보내는 주소·대시보드 주소·받는 사람 1명 이상·알림 종류 1개 이상이 있어야 함(CHECK). transport_* = smtp_changed_at 시점 설정의 마지막 연결 확인 결과.'
+}
+
+Table ops_email_alert_cursor {
+  id smallint [pk]
+  processed_through_seq bigint [not null]
+  armed_at timestamptz [not null]
+  last_tick_at timestamptz
+  Note: '033. 메일 알림 주기 작업 처리 경계 1행(id=1). run_decision_events.id 이 순번까지 판단을 마침. 켤 때 그때의 최대 순번으로 옮김.'
+}
+
+Table ops_email_alerts {
+  id uuid [pk]
+  alert_key text [not null, unique]
+  kind text [not null]
+  first_seq bigint [not null]
+  last_seq bigint [not null]
+  notified_rank smallint [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  updated_at timestamptz [not null, default: `clock_timestamp()`]
+  Note: '033. 메일 알림 대상(사건 흐름 incident:<흐름 id> 또는 묶이지 않은 판정 job:·decision:). notified_rank = 보낸 가장 높은 위험 단계(1~3).'
+}
+
+Table ops_email_alert_incidents {
+  incident_id uuid [pk]
+  alert_id uuid [not null]
+  added_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (alert_id) [name: 'ops_email_alert_incidents_alert_idx']
+  }
+  Note: '033. 사건 → 메일 알림 대상(run_incidents FK 없음). 흐름 머리가 바뀌어도 같은 흐름을 새 사건으로 다시 보내지 않는다. 알림 대상 삭제 시 함께 삭제(ON DELETE CASCADE).'
+}
+
+Table ops_email_deliveries {
+  id uuid [pk]
+  alert_id uuid
+  kind text [not null]
+  reason text [not null]
+  risk_rank smallint
+  trigger_seq bigint
+  recipient text [not null]
+  payload jsonb [not null]
+  status text [not null]
+  attempts smallint [not null, default: 0]
+  next_attempt_at timestamptz
+  lease_until timestamptz
+  error_code text
+  smtp_code smallint
+  requested_by_actor_id text
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  sent_at timestamptz
+  finished_at timestamptz
+  indexes {
+    (alert_id, risk_rank, recipient) [unique, name: 'ops_email_deliveries_once_key']
+    (next_attempt_at) [name: 'ops_email_deliveries_due_idx', note: 'partial: status IN (queued, retrying)']
+    (lease_until) [name: 'ops_email_deliveries_lease_idx', note: 'partial: status = sending']
+    (created_at, id) [name: 'ops_email_deliveries_recent_idx', note: 'DESC, DESC']
+  }
+  Note: '033. 메일 발송 1건(알림 대상·위험 단계·받는 사람). kind incident|decision|test, status queued|sending|sent|retrying|failed|unknown|suppressed. alert_id NULL = 시험 발송 또는 정리된 알림 대상(ON DELETE SET NULL). payload = 메일에 넣을 사실 스냅숏(원문 로그·비밀 없음).'
+}
+
+Table ops_push_subscriptions {
+  id uuid [pk]
+  actor_id text [not null]
+  endpoint text [not null, unique]
+  p256dh text [not null]
+  auth text [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  updated_at timestamptz [not null, default: `clock_timestamp()`]
+  last_sent_at timestamptz
+  indexes {
+    (actor_id) [name: 'ops_push_subscriptions_actor_idx']
+  }
+  Note: '037. 웹 푸시 기기 구독(계정이 켠 기기 1대 = 1행). endpoint = 푸시 서비스 주소(https, 기기마다 하나), p256dh·auth = 그 기기로 보내는 내용 암호화 값. 서버 서명 키(VAPID)는 DB 밖.'
+}
+
+Table ops_push_alert_cursor {
+  id smallint [pk]
+  processed_through_seq bigint [not null]
+  armed_at timestamptz [not null]
+  last_tick_at timestamptz
+  Note: '037. 푸시 알림 주기 작업 처리 경계 1행(id=1). run_decision_events.id 이 순번까지 판단을 마침.'
+}
+
+Table ops_push_alerts {
+  id uuid [pk]
+  alert_key text [not null, unique]
+  kind text [not null]
+  first_seq bigint [not null]
+  last_seq bigint [not null]
+  notified_rank smallint [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  updated_at timestamptz [not null, default: `clock_timestamp()`]
+  Note: '037. 푸시 알림 대상(사건 흐름 incident:<흐름 id>, 033 ops_email_alerts와 같은 열). notified_rank = 판단한 가장 높은 위험 단계(1~3).'
+}
+
+Table ops_push_alert_incidents {
+  incident_id uuid [pk]
+  alert_id uuid [not null]
+  added_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (alert_id) [name: 'ops_push_alert_incidents_alert_idx']
+  }
+  Note: '037. 사건 → 푸시 알림 대상(run_incidents FK 없음). 알림 대상 삭제 시 함께 삭제(ON DELETE CASCADE).'
+}
+
+Table ops_push_deliveries {
+  id uuid [pk]
+  alert_id uuid
+  subscription_id uuid [not null]
+  actor_id text [not null]
+  kind text [not null]
+  reason text [not null]
+  risk_rank smallint
+  trigger_seq bigint
+  payload jsonb [not null]
+  status text [not null]
+  attempts smallint [not null, default: 0]
+  next_attempt_at timestamptz
+  lease_until timestamptz
+  error_code text
+  http_status smallint
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  sent_at timestamptz
+  finished_at timestamptz
+  indexes {
+    (alert_id, risk_rank, subscription_id) [unique, name: 'ops_push_deliveries_once_key']
+    (next_attempt_at) [name: 'ops_push_deliveries_due_idx', note: 'partial: status IN (queued, retrying)']
+    (lease_until) [name: 'ops_push_deliveries_lease_idx', note: 'partial: status = sending']
+    (actor_id, created_at) [name: 'ops_push_deliveries_actor_idx', note: 'ASC, DESC']
+    (subscription_id) [name: 'ops_push_deliveries_subscription_idx']
+  }
+  Note: '037. 푸시 발송 1건(알림 대상·위험 단계·기기). kind incident|decision|test, status queued|sending|sent|retrying|failed|suppressed. alert_id NULL = 시험 발송 또는 정리된 알림 대상(ON DELETE SET NULL). 구독 삭제 시 함께 삭제(ON DELETE CASCADE). payload = 알림에 넣을 사실 스냅숏(원문 로그·비밀 없음).'
+}
+
+// 035_trend_decisions. Trend (time-series frame) decisions, contracts/trend-decision.md. Detector writes, API reads; trend notification read marks API only.
+// 036_trend_decision_time_index adds run_trend_decisions_model_decided_idx (index only).
+Table run_trend_episodes {
+  id bigint [pk, increment]
+  source_id uuid [not null]
+  adapter_type text [not null]
+  process_id text [not null]
+  method_id text [not null]
+  model_version_id uuid
+  lookback_minutes integer [not null]
+  opened_at timestamptz [not null, default: `clock_timestamp()`]
+  first_tick_at timestamptz [not null]
+  last_anomalous_tick_at timestamptz [not null]
+  status text [not null]
+  closed_at timestamptz
+  anomalous_ticks integer [not null]
+  not_ready_minutes integer [not null, default: 0]
+  max_score float8 [not null]
+  method_family text [note: '039 생성 열 STORED(NULL 없음 — method_id NOT NULL): ml:* → ml, 그 밖 = method_id']
+  rule_set_revision bigint
+  reference_id uuid
+  severity text
+  indexes {
+    (opened_at, id) [name: 'run_trend_episodes_recent_idx', note: 'opened_at DESC, id DESC; 알림·시계열 이상 목록']
+    (source_id, adapter_type, process_id, opened_at) [name: 'run_trend_episodes_key_idx', note: 'opened_at DESC; 키별 목록']
+    (source_id, adapter_type, process_id, method_family) [unique, name: 'run_trend_episodes_open_idx', note: 'partial: WHERE status = open; 039 — 키 × 방법 가족(ML 1개 + 규칙마다 1개)']
+  }
+  Note: '035. 시계열 이상 구간(목록 1행 = 구간 1개 = 알림 1건). status open|closed(closed ⇔ closed_at 있음), 키당 열린 구간 최대 1. opened_at = INSERT 트랜잭션 clock_timestamp()(알림 시각). method_id ml:<key>(틀 접두는 강제하지 않음 — frame_mismatch 행·ml:eif), lookback_minutes 1~60, anomalous_ticks ≥ 1, max_score 유한. GENERATED ALWAYS identity(SSE trend 순번), Detector가 advisory lock(81744,0) 아래에서 써 id 순서 = 커밋 순서.'
+}
+
+Table run_trend_decisions {
+  id bigint [pk, increment]
+  source_id uuid [not null]
+  adapter_type text [not null]
+  process_id text [not null]
+  tick_at timestamptz [not null]
+  lookback_minutes integer [not null]
+  method_id text [not null]
+  model_version_id uuid
+  frame text [not null]
+  active_model_set_revision bigint
+  status text [not null]
+  anomalous boolean
+  code text
+  cause text
+  failure_code text
+  score float8
+  threshold float8
+  direction text
+  episode_id bigint
+  evidence jsonb [not null]
+  decided_at timestamptz [not null, default: `clock_timestamp()`]
+  method_family text [note: '039 생성 열 STORED(NULL 없음 — method_id NOT NULL): ml:* → ml, 그 밖 = method_id']
+  rule_set_revision bigint
+  reference_id uuid
+  indexes {
+    (source_id, adapter_type, process_id, tick_at, method_family) [unique, name: 'run_trend_decisions_key', note: '039 — 키 × tick × 방법 가족']
+    (episode_id) [name: 'run_trend_decisions_episode_idx', note: 'partial: WHERE episode_id IS NOT NULL']
+    (model_version_id, decided_at) [name: 'run_trend_decisions_model_decided_idx', note: '036; API 운영 상태 집계(모델 버전 + 최근 1시간·24시간)']
+  }
+  Note: '035. 키 × 1분 tick 판정 1행, 창 [tick_at − lookback_minutes분, tick_at). frame trend, status succeeded|not_ready|failed. not_ready cause coverage_unknown|new_key|insufficient_history|insufficient_traffic, failed cause frame_mismatch|failure(+ failure_code artifact_invalid|invalid_score|exception). anomalous·score·threshold·direction은 succeeded만, code(카탈로그 resultCode)·episode_id는 이상 tick만. evidence 객체 16KB 이하. 런타임 역할은 INSERT만(과거 판정 불변).'
+}
+
+// 039_trend_rules. 창 변화 규칙(robust z) 기준값, contracts/rule-set.md v4·trend-decision.md 17절. Trainer appends, Detector·API read.
+// 039 also widens run_trend_decisions/run_trend_episodes (method_family, rule_set_revision, reference_id, episode severity, kind CHECKs)
+// and ops_rule_set_revisions.content_hash_version CHECK to (1,2,3,4).
+Table ops_trend_rule_references {
+  id uuid [pk]
+  source_id uuid [not null]
+  job_id uuid [not null, unique]
+  snapshot_id uuid [not null]
+  lookback_minutes integer [not null]
+  format_version text [not null]
+  document jsonb [not null]
+  document_sha256 text [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (created_at, id) [name: 'ops_trend_rule_references_recent_idx', note: 'created_at DESC, id DESC']
+  }
+  Note: '039. 기준 학습 작업(trend_rule_reference) 1건 = 1행, 불변(erd_v03_immutable). lookback_minutes 15|30|60, format_version trend-rule-reference-v1, document = 키별 기준값·상수·판정선 추천, document_sha256 = 정규 JSON SHA-256.'
+}
+
+Table ops_user_trend_notification_reads {
+  actor_id text [not null]
+  episode_id bigint [not null]
+  read_through timestamptz [not null]
+  read_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (actor_id, episode_id) [pk]
+  }
+  Note: '035. 시계열 알림 항목별 읽음(028 작업 알림 읽음과 같은 모양, FK 없음 — API가 정리). 그 구간의 opened_at이 read_through 이하이면 읽음.'
+}
+
+Table run_recheck_runs {
+  id uuid [pk]
+  seq bigint [not null, unique, increment]
+  source_id uuid [not null]
+  transaction_cursor_at timestamptz [not null]
+  transaction_cursor_id uuid [not null]
+  event_cursor bigint [not null]
+  transactions integer [not null]
+  candidates integer [not null]
+  enqueued integer [not null]
+  started_at timestamptz [not null]
+  finished_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, seq) [name: 'run_recheck_runs_cursor_idx', note: 'seq DESC; last cursor lookup']
+  }
+  Note: '024 [제안, DB 세션 확정 대기]. 관계 규칙 재판정 탐색 1회(원본 1개) = 1행, 실행 트랜잭션 끝에 INSERT. transaction_cursor_* = 마지막으로 처리한 TRANSACTION 관측 (persisted_at, id), event_cursor = 마지막으로 읽은 run_decision_events.id(≥ 0). seq = GENERATED ALWAYS identity, advisory lock(81742,0) 아래에서만 INSERT라 seq 순서 = 커밋 순서. 건수 3종 ≥ 0, finished_at ≥ started_at. 불변(019와 같은 문장 단위 트리거).'
+}
+
+Table ops_response_codes {
+  code text [pk]
+  enum_name text
+  code_type text
+  http_status text
+  message_key text
+  message text [not null]
+  origin text [not null]
+  revision integer [not null, default: 1]
+  updated_at timestamptz [not null, default: `clock_timestamp()`]
+  updated_by_actor_id text [not null]
+  Note: '025. 응답 코드 사전(코드당 1행, 삭제 없음). code 인쇄 가능한 ASCII 1~64자(룰 세트 byCode 키 형식). origin import|edited(화면 메시지 편집), 가져오기는 기본으로 edited 행을 덮지 않는다. revision = 화면 편집 낙관적 잠금. 값은 가져오기 도구로 DB에만 넣는다(저장소에 없음). 코드별 위험도는 룰 세트 hard:transaction-failed가 정본. Detector는 읽지 않음.'
+}
+
+Table ops_response_code_changes {
+  id bigint [pk, increment]
+  code text [not null]
+  kind text [not null]
+  message_before text
+  message_after text [not null]
+  actor_id text [not null]
+  changed_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (code, id) [name: 'ops_response_code_changes_code_idx', note: 'code, id DESC']
+  }
+  Note: '025. 응답 코드 메시지 변경 기록(추가만, 수정·삭제 권한 없음). kind import|edit, message_before NULL = 처음 넣은 행. GENERATED ALWAYS identity.'
+}
+
+Ref: ops_demo_passes.run_id > ops_demo_runs.id
+Ref: data_demo_deliveries.pass_id > ops_demo_passes.id
+Ref: data_observations.id - data_demo_deliveries.observation_id
+Ref: run_jobs.id - data_demo_deliveries.job_id
+Ref: data_input_replays.source_id > ops_sources.id
+Ref: data_input_replay_rows.replay_id > data_input_replays.id
+Ref: ops_input_runs.source_id > ops_sources.id
+Ref: ops_input_runs.replay_id >? data_input_replays.id
+Ref: ops_sources.id - ops_input_controls.source_id
+Ref: ops_input_controls.run_id >? ops_input_runs.id
+Ref: ops_input_controls.config_version_id >? ml_config_versions.id
+Ref: data_observations.id - data_input_origins.observation_id
+Ref: data_input_origins.run_id > ops_input_runs.id
+// 011 refs
+Ref: run_jobs.id - data_evaluation_sets.job_id
+Ref: data_evaluation_sets.source_id > ops_sources.id
+Ref: data_evaluation_sets.(snapshot_id, source_id) > data_snapshots.(id, source_id)
+Ref: run_jobs.id - run_config_comparisons.job_id
+Ref: run_config_comparisons.evaluation_set_id > data_evaluation_sets.id
+Ref: run_config_comparisons.source_id > ops_sources.id
+Ref: run_config_comparisons.baseline_config_version_id >? ml_config_versions.id
+Ref: run_config_comparison_items.comparison_id > run_config_comparisons.id
+Ref: run_config_comparison_items.config_version_id > ml_config_versions.id
+// Composite FK display: the evaluation must belong to the same configuration (002 unique (id, config_version_id)).
+Ref: run_config_comparison_items.(evaluation_id, config_version_id) >? run_evaluations.(id, config_version_id)
+Ref: run_evaluations.comparison_id >? run_config_comparisons.id
+Ref: run_evaluations.evaluation_set_id >? data_evaluation_sets.id
+// 012 refs
+Ref: run_decision_interims.job_id > run_jobs.id
+// Composite FK display: the attempt must belong to the same job (unique (id, job_id)).
+Ref: run_decision_interims.(attempt_id, job_id) > run_job_attempts.(id, job_id)
+Ref: run_decision_interims.(superseded_by_attempt_id, job_id) >? run_job_attempts.(id, job_id)
+// Composite FK display: child interim_id is individually UNIQUE; event kind must equal the record kind.
+Ref: run_decision_events.(interim_id, event_kind) >? run_decision_interims.(id, kind)
+// 014: workflow/feedback/read targets (exactly one of job_id, decision_id).
+Ref: run_decision_workflow_events.job_id >? run_jobs.id
+Ref: run_decision_workflow_events.decision_id >? run_process_decisions.id
+Ref: run_decision_feedback.job_id >? run_jobs.id
+Ref: run_decision_feedback.decision_id >? run_process_decisions.id
+Ref: run_decision_feedback.id ?- run_decision_feedback.supersedes_id
+Ref: run_decision_feedback.origin_id >? run_decision_feedback.id
+Ref: run_decision_reads.job_id >? run_jobs.id
+Ref: run_decision_reads.decision_id >? run_process_decisions.id
+// 015: restored_from_revision self references.
+Ref: ops_rule_set_revisions.restored_from_revision >? ops_rule_set_revisions.revision
+Ref: ops_active_model_set_revisions.restored_from_revision >? ops_active_model_set_revisions.revision
+Ref: ops_detection_policy_revisions.restored_from_revision >? ops_detection_policy_revisions.revision
+// 019 refs (added_by_run: DEFERRABLE INITIALLY DEFERRED in SQL).
+Ref: run_incident_runs.source_id > ops_sources.id
+Ref: run_incidents.source_id > ops_sources.id
+Ref: run_incidents.continues_from >? run_incidents.id
+Ref: run_incidents.added_by_run > run_incident_runs.id
+Ref: run_process_decisions.id - run_incident_members.decision_id
+Ref: run_incident_members.incident_id > run_incidents.id
+Ref: run_incident_members.added_by_run > run_incident_runs.id
+Ref: run_incident_events.incident_id > run_incidents.id
+Ref: run_incident_events.target_incident_id >? run_incidents.id
+Ref: run_incident_events.added_by_run > run_incident_runs.id
+Ref: run_recheck_runs.source_id > ops_sources.id
+// 025 refs
+Ref: ops_response_code_changes.code > ops_response_codes.code
+// 033 refs
+Ref: ops_email_alert_incidents.alert_id > ops_email_alerts.id [delete: cascade]
+Ref: ops_email_deliveries.alert_id >? ops_email_alerts.id [delete: set null]
+// 037 refs
+Ref: ops_push_alert_incidents.alert_id > ops_push_alerts.id [delete: cascade]
+Ref: ops_push_deliveries.alert_id >? ops_push_alerts.id [delete: set null]
+Ref: ops_push_deliveries.subscription_id > ops_push_subscriptions.id [delete: cascade]
+// 035 refs
+Ref: run_trend_episodes.source_id > ops_sources.id
+Ref: run_trend_episodes.model_version_id > ml_config_versions.id
+Ref: run_trend_decisions.source_id > ops_sources.id
+Ref: run_trend_decisions.model_version_id > ml_config_versions.id
+Ref: run_trend_decisions.active_model_set_revision > ops_active_model_set_revisions.revision
+Ref: run_trend_decisions.episode_id >? run_trend_episodes.id
+Ref: ops_trend_rule_references.source_id > ops_sources.id
+Ref: run_jobs.id - ops_trend_rule_references.job_id
+Ref: ops_trend_rule_references.snapshot_id > data_snapshots.id
+Ref: run_trend_episodes.rule_set_revision > ops_rule_set_revisions.revision
+Ref: run_trend_episodes.reference_id > ops_trend_rule_references.id
+Ref: run_trend_decisions.rule_set_revision > ops_rule_set_revisions.revision
+Ref: run_trend_decisions.reference_id > ops_trend_rule_references.id

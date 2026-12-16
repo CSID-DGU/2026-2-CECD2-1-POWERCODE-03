@@ -1,0 +1,17 @@
+data/
+datasets/
+node_modules/
+__pycache__/
+.venv/
+*.csv
+*.tsv
+*.sql
+*.sqlite
+*.db
+*.npz
+*.ndjson
+# inputs.json and the two window-search data caches are intentionally included.
+# Root .gitignore allows only the exact requested joblib paths.
+*.log
+*.env
+*.env.*

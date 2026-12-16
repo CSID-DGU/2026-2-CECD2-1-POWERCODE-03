@@ -7,11 +7,12 @@ import json
 import math
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, Mapping
 
-from pg_queue import enqueue
+from collector import source_clock
+
 
 Layer = Literal["T", "P", "M"]
 
@@ -37,6 +38,7 @@ TABLES: dict[Layer, str] = {
     "P": "data_processes",
     "M": "data_messages",
 }
+_FIELDS: dict[Layer, tuple[str, ...]] = {layer: TEXT_FIELDS[layer] + NUMERIC_FIELDS[layer] for layer in TABLES}
 
 
 @dataclass(frozen=True)
@@ -58,9 +60,10 @@ def _scalar(value: Any) -> str | int | float | bool | None:
 
 def project_observation(layer: Layer, raw: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """허용 필드만 새 객체로 복사하고 미제공 필드를 기록한다."""
-    if layer not in TABLES or not isinstance(raw, Mapping):
+    # type(...) is dict first: the ABC isinstance check is slow and every JSON object is a dict.
+    if layer not in TABLES or not (type(raw) is dict or isinstance(raw, Mapping)):
         raise ValueError("유효한 T/P/M 계층과 객체 형태의 원천값이 필요하다")
-    fields = TEXT_FIELDS[layer] + NUMERIC_FIELDS[layer]
+    fields = _FIELDS[layer]
     allowed = {field: _scalar(raw[field]) for field in fields if field in raw}
     missing = [field for field in fields if field not in raw]
     return allowed, missing
@@ -92,6 +95,37 @@ def _typed_values(layer: Layer, allowed: Mapping[str, Any]) -> tuple[dict[str, A
     return typed, flags
 
 
+# json.dumps(allowed, sort_keys=True, separators=(",", ":"), ensure_ascii=False) with one reused encoder (same text).
+_ALLOWED_JSON = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+@dataclass(frozen=True)
+class Projection:
+    """한 관측의 저장 값. `ingest_observation`과 공유 입력 일괄 입고(`input_store.admit_batch`)가 같은 값을 쓴다."""
+    allowed: dict[str, Any]
+    missing: list[str]
+    typed: dict[str, Any]
+    flags: list[str]
+    allowed_json: str
+    content_hash: str
+
+
+def prepare_projection(layer: Layer, raw: Mapping[str, Any], execution_id: uuid.UUID | None) -> Projection:
+    """허용 필드 투영·열 값·품질 표시·content_hash(allowed_values JSON의 sha256)."""
+    allowed, missing = project_observation(layer, raw)
+    typed, flags = _typed_values(layer, allowed)
+    if execution_id is None:
+        flags.append("execution_identity_unverified")
+    allowed_json = _ALLOWED_JSON.encode(allowed)
+    content_hash = hashlib.sha256(allowed_json.encode("utf-8")).hexdigest()
+    return Projection(allowed, missing, typed, flags, allowed_json, content_hash)
+
+
+def check_received_at(api_received_at: datetime | None) -> None:
+    if api_received_at is not None and (not isinstance(api_received_at, datetime) or api_received_at.utcoffset() is None):
+        raise ValueError("api_received_at은 시간대 있는 datetime이어야 한다")
+
+
 def ingest_observation(
     conn: Any,
     *,
@@ -104,11 +138,15 @@ def ingest_observation(
     detection_eligible: bool = False,
     source_revision_token: str | None = None,
     benchmark_run_id: str | None = None,
+    api_received_at: datetime | None = None,
 ) -> IngestResult:
-    """투영 관측값·계층별 행·탐지 메시지를 하나의 트랜잭션에 기록한다.
+    """투영 관측값·계층별 행·변수 계산 메시지를 하나의 트랜잭션에 기록한다.
 
     호출자는 검증된 source, 버전이 반영된 dedup_key, 실행 식별과 revision을 제공한다.
-    실행 식별이 불명확하면 관측값은 보존하되 탐지 큐에는 넣지 않는다.
+    실행 식별이 불명확하면 관측값은 보존하되 변수 계산 큐에는 넣지 않는다.
+    원천 시각 열(`source_log_occurred_at`·`source_log_time_raw`·`clock_status`·`parsed_times`)은 같은 트랜잭션에서
+    원천 `clock_basis`를 읽어 채운다(contracts/collector-metrics.md 1.1). `api_received_at`은 API 조회 응답 수신 시각
+    (api_client receipt `finished_at`)이고 CSV·재생 경로는 None(NULL)이다.
     """
     if not isinstance(source_id, uuid.UUID) or not isinstance(dedup_key, str) or not dedup_key.strip():
         raise ValueError("source_id와 비어 있지 않은 dedup_key가 필요하다")
@@ -122,29 +160,34 @@ def ingest_observation(
         raise ValueError("검증된 실행 식별이 있는 PROCESS만 탐지 큐에 등록할 수 있다")
     if benchmark_run_id is not None and (not isinstance(benchmark_run_id, str) or not benchmark_run_id):
         raise ValueError("benchmark_run_id는 비어 있지 않은 문자열이어야 한다")
+    check_received_at(api_received_at)
 
-    allowed, missing = project_observation(layer, raw)
-    typed, flags = _typed_values(layer, allowed)
-    if execution_id is None:
-        flags.append("execution_identity_unverified")
-    allowed_json = json.dumps(allowed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    content_hash = hashlib.sha256(allowed_json.encode("utf-8")).hexdigest()
+    projected = prepare_projection(layer, raw, execution_id)
+    allowed, missing, typed, flags = projected.allowed, projected.missing, projected.typed, projected.flags
+    allowed_json, content_hash = projected.allowed_json, projected.content_hash
     observation_id = uuid.uuid4()
 
     with conn.transaction():
         with conn.cursor() as cur:
+            # 운영자 `clock-basis verify`는 다음 INSERT부터 반영된다(같은 트랜잭션의 원천 행 값).
+            cur.execute("SELECT clock_basis FROM ops_sources WHERE id = %s", (source_id,))
+            basis_row = cur.fetchone()
+            source_time = source_clock.resolve(allowed, basis_row[0] if basis_row else None)
             cur.execute(
                 """INSERT INTO data_observations
                      (id, source_id, layer, execution_id, revision_no, dedup_key, content_hash,
-                      source_revision_token, api_received_at, persisted_at, clock_status,
+                      source_revision_token, source_log_time_raw, source_log_occurred_at,
+                      api_received_at, persisted_at, clock_status,
                       parsed_times, allowed_values, quality_flags, missing_fields)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s,
-                           clock_timestamp(), clock_timestamp(), 'unknown', '{}'::jsonb,
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                           %s, clock_timestamp(), %s, %s::jsonb,
                            %s::jsonb, %s::jsonb, %s::jsonb)
                    ON CONFLICT (source_id, layer, dedup_key) DO NOTHING
                    RETURNING id""",
                 (observation_id, source_id, layer, execution_id, revision_no,
-                 dedup_key, content_hash, source_revision_token, allowed_json,
+                 dedup_key, content_hash, source_revision_token,
+                 source_time.raw, source_time.occurred_at, api_received_at,
+                 source_time.clock_status, source_time.parsed_json(), allowed_json,
                  json.dumps(flags), json.dumps(missing)),
             )
             inserted = cur.fetchone()
@@ -170,13 +213,6 @@ def ingest_observation(
                 (observation_id, *(typed[field] for field in columns)),
             )
         if detection_eligible:
-            message = {
-                "schemaVersion": 1,
-                "eventId": str(uuid.uuid4()),
-                "observationId": str(observation_id),
-                "enqueuedAt": datetime.now(timezone.utc).isoformat(),
-            }
-            if benchmark_run_id is not None:
-                message["benchmarkRunId"] = benchmark_run_id
-            enqueue(conn, "detection", message)
+            from detector.jobs import enqueue_observation
+            enqueue_observation(conn, observation_id, benchmark_run_id=benchmark_run_id)
     return IngestResult(observation_id, True, detection_eligible)

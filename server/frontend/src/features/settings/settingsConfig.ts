@@ -14,7 +14,6 @@ export type SettingsToggleConfig = {
 };
 
 export type SeverityChannelConfig = {
-  description: string;
   label: string;
   severity: "critical" | "warning" | "info";
   subLabel: string;
@@ -23,31 +22,17 @@ export type SeverityChannelConfig = {
 export type IntegrationMetaConfig = {
   description: string;
   icon: Icon;
-  iconBackground: string;
-  iconColor: string;
   title: string;
   titleLabel: string;
 };
 
+/** 위험도별 알림 채널 카드 설명(세 줄을 한 줄로, 사용자 승인 11/21). 메일 알림은 연동 관리에서 설정한다. */
+export const severityChannelDescription = "위험도별 알림 채널은 지원하지 않습니다. 메일 알림은 연동 관리에서 설정합니다.";
+
 export const severityChannelSettings: SeverityChannelConfig[] = [
-  {
-    severity: "critical",
-    label: "위험",
-    subLabel: "Critical",
-    description: "위험도별 알림 채널과 외부 전송은 현재 서버에서 지원하지 않습니다.",
-  },
-  {
-    severity: "warning",
-    label: "주의",
-    subLabel: "Warning",
-    description: "위험도별 알림 채널과 외부 전송은 현재 서버에서 지원하지 않습니다.",
-  },
-  {
-    severity: "info",
-    label: "참고",
-    subLabel: "Info",
-    description: "위험도별 알림 채널과 외부 전송은 현재 서버에서 지원하지 않습니다.",
-  },
+  { severity: "critical", label: "위험", subLabel: "Critical" },
+  { severity: "warning", label: "주의", subLabel: "Warning" },
+  { severity: "info", label: "참고", subLabel: "Info" },
 ];
 
 export const notificationTimeSettings: SettingsToggleConfig[] = [
@@ -82,14 +67,6 @@ export const dashboardDisplaySettings: SettingsToggleConfig[] = [
   },
 ];
 
-export const homeWidgetSettings: SettingsToggleConfig[] = [
-  {
-    label: "빈 위젯 catalog 표시",
-    description: "숨긴 위젯과 추가 가능한 위젯을 갤러리에서 관리합니다.",
-    enabled: true,
-  },
-];
-
 export const permissionSettings: SettingsToggleConfig[] = [
   {
     label: "상태 변경 확인",
@@ -121,23 +98,17 @@ export const integrationMeta = {
     titleLabel: "Slack Incoming Webhook",
     description: "Slack 알림 연동은 현재 서버에서 지원하지 않습니다.",
     icon: IconBrandSlack,
-    iconBackground: "#f4ede4",
-    iconColor: "#4A154B",
   },
   email: {
     title: "이메일 (SMTP) 연동",
     titleLabel: "SMTP 아웃바운드 서버",
-    description: "이메일 알림 연동은 현재 서버에서 지원하지 않습니다.",
+    description: "위험 사건 알림을 메일로 보냅니다.",
     icon: IconMail,
-    iconBackground: "var(--theme-soft, #e8f0ff)",
-    iconColor: "var(--theme-color, #2f6fed)",
   },
   webhook: {
     title: "커스텀 Webhook 연동",
     titleLabel: "Webhook (JSON POST)",
     description: "Webhook 연동은 현재 서버에서 지원하지 않습니다.",
     icon: IconWebhook,
-    iconBackground: "#eef2f6",
-    iconColor: "#3b82f6",
   },
 } satisfies Record<string, IntegrationMetaConfig>;

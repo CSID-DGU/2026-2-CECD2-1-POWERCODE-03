@@ -1,40 +1,51 @@
 import { Slot } from "@radix-ui/react-slot";
 import { cva, type VariantProps } from "class-variance-authority";
 import type { ComponentProps } from "react";
-import { cn } from "../../lib/utils";
+import { motionClasses } from "@/lib/motion";
+import { cn } from "@/lib/utils";
 
-const buttonVariants = cva(
-  "inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-full border text-sm font-medium transition-colors disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4",
-  {
+const buttonVariants = cva([
+  "inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium outline-none disabled:pointer-events-none disabled:opacity-50 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  motionClasses.press,
+], {
     variants: {
       variant: {
-        default: "border-neutral-900 bg-neutral-900 text-white hover:bg-neutral-800",
-        outline: "border-neutral-200 bg-white text-neutral-900 hover:bg-neutral-50",
-        ghost: "border-transparent bg-transparent text-neutral-700 hover:bg-neutral-100",
+        default: "bg-primary text-primary-foreground shadow-xs hover:bg-primary/90",
+        destructive:
+          "bg-destructive text-primary-foreground shadow-xs hover:bg-destructive/90 focus-visible:ring-destructive/20",
+        outline:
+          "border bg-card shadow-xs hover:bg-accent hover:text-accent-foreground aria-[current=page]:bg-accent",
+        secondary: "bg-secondary text-secondary-foreground shadow-xs hover:bg-secondary/80",
+        // info 패널(Alert info) 안 주 명령(사용자 11/30, 모델 교체 추천의 수락하고 교체): 기존 info-text 바탕 + 흰 글씨(대비 5.77:1, hover 90% 4.85:1).
+        info: "bg-info-text text-primary-foreground shadow-xs hover:bg-info-text/90 focus-visible:border-info-text focus-visible:ring-info-text/40",
+        ghost: "hover:bg-accent hover:text-accent-foreground aria-[current=page]:bg-accent",
+        link: "text-primary underline-offset-4 hover:underline",
       },
       size: {
-        default: "px-4",
-        sm: "h-8 px-3 text-xs",
-        icon: "size-9 p-0",
-        "icon-sm": "size-8 p-0",
+        default: "h-9 px-4 py-2 has-[>svg]:px-3",
+        sm: "h-8 gap-1.5 rounded-md px-3 has-[>svg]:px-2.5",
+        lg: "h-10 rounded-md px-6 has-[>svg]:px-4",
+        icon: "size-9",
+        "icon-sm": "size-8",
       },
     },
-    defaultVariants: {
-      variant: "default",
-      size: "default",
-    },
+    defaultVariants: { variant: "default", size: "default" },
   },
 );
 
 type ButtonProps = ComponentProps<"button"> &
-  VariantProps<typeof buttonVariants> & {
-    asChild?: boolean;
-  };
+  VariantProps<typeof buttonVariants> & { asChild?: boolean };
 
+/** 기본 type="button"(ui.md). 제출 버튼은 type="submit" 명시. URL 이동은 asChild + Link. */
 export const Button = ({ asChild = false, className, size, variant, ...props }: ButtonProps) => {
   const Component = asChild ? Slot : "button";
-
-  return <Component className={cn(buttonVariants({ className, size, variant }))} {...props} />;
+  return (
+    <Component
+      data-slot="button"
+      type={asChild ? undefined : "button"}
+      className={cn(buttonVariants({ size, variant }), className)}
+      {...props}
+    />
+  );
 };
-
 export { buttonVariants };
