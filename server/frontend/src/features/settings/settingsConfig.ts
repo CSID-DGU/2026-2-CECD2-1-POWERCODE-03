@@ -1,0 +1,114 @@
+import {
+  IconBrandSlack,
+  IconMail,
+  IconWebhook,
+  type Icon,
+} from "@tabler/icons-react";
+
+export type SettingsToggleConfig = {
+  description: string;
+  disabled?: boolean;
+  disabledReason?: string;
+  enabled?: boolean;
+  label: string;
+};
+
+export type SeverityChannelConfig = {
+  label: string;
+  severity: "critical" | "warning" | "info";
+  subLabel: string;
+};
+
+export type IntegrationMetaConfig = {
+  description: string;
+  icon: Icon;
+  title: string;
+  titleLabel: string;
+};
+
+/** 위험도별 알림 채널 카드 설명(세 줄을 한 줄로, 사용자 승인 11/21). 메일 알림은 연동 관리에서 설정한다. */
+export const severityChannelDescription = "위험도별 알림 채널은 지원하지 않습니다. 메일 알림은 연동 관리에서 설정합니다.";
+
+export const severityChannelSettings: SeverityChannelConfig[] = [
+  { severity: "critical", label: "위험", subLabel: "Critical" },
+  { severity: "warning", label: "주의", subLabel: "Warning" },
+  { severity: "info", label: "참고", subLabel: "Info" },
+];
+
+export const notificationTimeSettings: SettingsToggleConfig[] = [
+  {
+    label: "운영 시간 우선",
+    description: "알림 예약과 운영 시간 정책은 서버에서 지원하지 않습니다.",
+    disabled: true,
+    disabledReason: "서버 알림 정책과 연결되지 않습니다.",
+  },
+  {
+    label: "야간 알림 축소",
+    description: "야간 알림 필터링과 외부 발송은 서버에서 지원하지 않습니다.",
+    disabled: true,
+    disabledReason: "서버 알림 정책과 연결되지 않습니다.",
+  },
+];
+
+export const dashboardDisplaySettings: SettingsToggleConfig[] = [
+  {
+    label: "밀도 높은 레이아웃",
+    description: "운영 모니터링에 맞춰 카드 간격을 좁게 유지합니다.",
+    enabled: true,
+  },
+  {
+    label: "상단 헤더 축소",
+    description: "분석 화면에서 콘텐츠 영역을 더 크게 사용합니다.",
+    enabled: true,
+  },
+  {
+    label: "숫자 강조",
+    description: "위험도 점수와 처리시간 수치를 더 크게 표시합니다.",
+  },
+];
+
+export const permissionSettings: SettingsToggleConfig[] = [
+  {
+    label: "상태 변경 확인",
+    description: "상태 변경은 현재 서버에 저장되지 않습니다.",
+    disabled: true,
+    disabledReason: "서버 지원 후 사용할 수 있습니다.",
+  },
+];
+
+export const feedbackSettings: SettingsToggleConfig[] = [
+  {
+    label: "Toast 알림",
+    description: "작업 결과 안내로 사용하며 끄기 설정은 제공하지 않습니다.",
+    enabled: true,
+    disabled: true,
+    disabledReason: "화면 안내는 앱에서 계속 표시됩니다.",
+  },
+  {
+    label: "효과음",
+    description: "효과음 알림은 현재 지원하지 않습니다.",
+    disabled: true,
+    disabledReason: "지원 예정인 설정입니다.",
+  },
+];
+
+export const integrationMeta = {
+  slack: {
+    title: "Slack 알림 연동",
+    titleLabel: "Slack Incoming Webhook",
+    description: "Slack 알림 연동은 현재 서버에서 지원하지 않습니다.",
+    icon: IconBrandSlack,
+  },
+  email: {
+    title: "이메일 (SMTP) 연동",
+    titleLabel: "SMTP 아웃바운드 서버",
+    description: "위험 사건 알림을 메일로 보냅니다.",
+    icon: IconMail,
+  },
+  webhook: {
+    title: "커스텀 Webhook 연동",
+    titleLabel: "Webhook (JSON POST)",
+    description: "Webhook 연동은 현재 서버에서 지원하지 않습니다.",
+    icon: IconWebhook,
+  },
+} satisfies Record<string, IntegrationMetaConfig>;
